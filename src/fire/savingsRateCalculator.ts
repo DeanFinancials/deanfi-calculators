@@ -304,14 +304,14 @@ export const FIRE_BENCHMARKS: Omit<FIREBenchmark, 'achieved'>[] = [
   {
     name: 'Aggressive FIRE',
     rate: 0.60,
-    yearsToFI: 12.5,
+    yearsToFI: 12.4,
     description: 'Accelerated path to financial freedom',
     color: '#f43f5e' // rose
   },
   {
     name: 'Extreme FIRE',
     rate: 0.70,
-    yearsToFI: 8.5,
+    yearsToFI: 8.8,
     description: 'Living lean, retiring soon!',
     color: '#ec4899' // pink
   },
@@ -325,7 +325,7 @@ export const FIRE_BENCHMARKS: Omit<FIREBenchmark, 'achieved'>[] = [
   {
     name: 'Legendary',
     rate: 0.80,
-    yearsToFI: 5.5,
+    yearsToFI: 5.6,
     description: 'Remarkable discipline - FI in ~5 years',
     color: '#eab308' // yellow/gold
   }
@@ -340,9 +340,9 @@ export const DEFAULT_ASSUMPTIONS = {
   /** Safe withdrawal rate (4% rule) */
   withdrawalRate: 0.04,
   /** Expected expense growth (lifestyle inflation) */
-  expenseGrowthRate: 0.02,
+  expenseGrowthRate: 0, // flat in today's dollars, matching yearsToFI
   /** Expected income growth */
-  incomeGrowthRate: 0.02,
+  incomeGrowthRate: 0, // flat in today's dollars, matching yearsToFI
   /** Projection years */
   projectionYears: 50
 };
@@ -410,12 +410,15 @@ export function calculatePostTaxAdjustedSavingsRate(
  * @param currentNetWorth - Current invested assets (default: 0)
  * @param expectedReturn - Real return after inflation (default: 5%)
  * @param withdrawalRate - Safe withdrawal rate (default: 4%)
+ * @param annualIncome - Income the savings rate is measured against. Needed to
+ *   express current net worth in years of income; without it, net worth is ignored.
  */
 export function calculateYearsToFI(
   savingsRate: number,
   currentNetWorth: number = 0,
   expectedReturn: number = DEFAULT_ASSUMPTIONS.expectedReturn,
-  withdrawalRate: number = DEFAULT_ASSUMPTIONS.withdrawalRate
+  withdrawalRate: number = DEFAULT_ASSUMPTIONS.withdrawalRate,
+  annualIncome?: number
 ): number {
   // If already at 100% savings rate, FI is immediate (theoretically)
   if (savingsRate >= 1) return 0;
@@ -430,10 +433,11 @@ export function calculateYearsToFI(
   // Since we're working with rates, FIRE number = spending_rate / withdrawal_rate
   const fireNumberRatio = spendingRate / withdrawalRate;
   
-  // Current wealth ratio (current net worth / annual income equivalent)
+  // Current wealth ratio (current net worth / annual income)
   // We normalize by assuming income = 1, so savings = savingsRate, expenses = spendingRate
-  const currentWealthRatio = currentNetWorth > 0 ? 
-    currentNetWorth / (currentNetWorth / (1 - spendingRate / savingsRate)) * savingsRate : 0;
+  const currentWealthRatio = currentNetWorth > 0 && annualIncome !== undefined && annualIncome > 0
+    ? currentNetWorth / annualIncome
+    : 0;
   
   // If already FI
   if (currentWealthRatio >= fireNumberRatio) return 0;
@@ -449,6 +453,39 @@ export function calculateYearsToFI(
   }
   
   return years >= maxYears ? Infinity : years;
+}
+
+/**
+ * Years until a portfolio reaches a dollar target with level annual savings
+ * at a real return (all values in today's dollars)
+ */
+function yearsToTarget(
+  currentNetWorth: number,
+  annualSavings: number,
+  target: number,
+  realReturn: number
+): number {
+  if (currentNetWorth >= target) return 0;
+  if (annualSavings <= 0 && (currentNetWorth <= 0 || realReturn <= 0)) return Infinity;
+  let balance = currentNetWorth;
+  for (let years = 1; years <= 100; years++) {
+    balance = balance * (1 + realReturn) + annualSavings;
+    if (balance >= target) return years;
+  }
+  return Infinity;
+}
+
+/**
+ * Income base for the post-tax-adjusted rate: take-home pay plus savings
+ * taken out of the paycheck before it arrives (pre-tax and Roth 401(k))
+ * plus employer contributions. IRA contributions are paid from take-home pay,
+ * so they are not added back.
+ */
+function adjustedIncomeBase(inputs: SavingsRateInputs): number {
+  return inputs.netIncome +
+    (inputs.contribution401k ?? 0) +
+    (inputs.roth401k ?? 0) +
+    (inputs.employerMatch ?? 0);
 }
 
 /**
@@ -556,11 +593,15 @@ export function calculateAllSavingsRates(
   savingsBreakdown: SavingsBreakdown
 ): SavingsRateByMethod[] {
   const { grossIncome, netIncome } = inputs;
-  const { totalSavings, preTaxRetirement } = savingsBreakdown;
+  const { totalSavings } = savingsBreakdown;
   
   const grossRate = calculateGrossSavingsRate(totalSavings, grossIncome);
   const netRate = calculateNetSavingsRate(totalSavings, netIncome);
-  const adjustedRate = calculatePostTaxAdjustedSavingsRate(totalSavings, netIncome, preTaxRetirement);
+  const adjustedRate = calculatePostTaxAdjustedSavingsRate(
+    totalSavings,
+    netIncome,
+    adjustedIncomeBase(inputs) - netIncome
+  );
   
   return [
     {
@@ -582,7 +623,7 @@ export function calculateAllSavingsRates(
       rate: adjustedRate,
       percentage: adjustedRate * 100,
       description: 'FIRE community standard - accounts for pre-tax contributions correctly',
-      formula: 'Total Savings ÷ (Net Income + Pre-Tax Contributions)'
+      formula: 'Total Savings ÷ (Take-Home Pay + 401(k) Contributions + Employer Match)'
     }
   ];
 }
@@ -647,11 +688,6 @@ export function generateSavingsProjections(
     // Calculate this year's FIRE number
     const fireNumber = currentExpenses / withdrawalRate;
     
-    // Check if FI achieved
-    if (!fiAchieved && portfolioValue >= fireNumber) {
-      fiAchieved = true;
-    }
-    
     // Investment returns
     const returns = portfolioValue * expectedReturn;
     
@@ -659,6 +695,11 @@ export function generateSavingsProjections(
     portfolioValue = portfolioValue + returns + currentAnnualSavings;
     cumulativeSavings += currentAnnualSavings;
     
+    // Check if FI achieved (end-of-year balance, matching yearsToFI)
+    if (!fiAchieved && portfolioValue >= fireNumber) {
+      fiAchieved = true;
+    }
+
     // Calculate progress
     const fiProgress = Math.min(100, (portfolioValue / fireNumber) * 100);
     
@@ -693,7 +734,6 @@ export function generateScenarios(
   annualSavings: number
 ): SavingsScenario[] {
   const {
-    netIncome,
     annualExpenses,
     currentNetWorth = 0,
     expectedReturn = DEFAULT_ASSUMPTIONS.expectedReturn,
@@ -706,9 +746,9 @@ export function generateScenarios(
   const rateScenarios = [0.20, 0.30, 0.40, 0.50, 0.60, 0.70];
   const colors = ['#60a5fa', '#34d399', '#a78bfa', '#f97316', '#f43f5e', '#ec4899'];
   
-  // Add current scenario
-  const currentYears = calculateYearsToFI(currentSavingsRate, currentNetWorth, expectedReturn, withdrawalRate);
+  // Add current scenario: your actual savings toward your actual FIRE number
   const fireNumber = annualExpenses / withdrawalRate;
+  const currentYears = yearsToTarget(currentNetWorth, annualSavings, fireNumber, expectedReturn);
   
   // Calculate portfolio at FI for current rate
   let currentPortfolioAtFI = currentNetWorth;
@@ -730,9 +770,12 @@ export function generateScenarios(
   rateScenarios.forEach((rate, index) => {
     if (Math.abs(rate - currentSavingsRate) < 0.05) return; // Skip if too close to current
     
-    const scenarioSavings = netIncome * rate;
-    const scenarioExpenses = netIncome * (1 - rate);
-    const scenarioYears = calculateYearsToFI(rate, currentNetWorth, expectedReturn, withdrawalRate);
+    // Same income base as the headline savings rate, so a row at your
+    // current rate lines up with your own result
+    const incomeBase = adjustedIncomeBase(inputs);
+    const scenarioSavings = incomeBase * rate;
+    const scenarioExpenses = incomeBase * (1 - rate);
+    const scenarioYears = calculateYearsToFI(rate, currentNetWorth, expectedReturn, withdrawalRate, incomeBase);
     const scenarioFireNumber = scenarioExpenses / withdrawalRate;
     
     // Calculate portfolio at FI
@@ -768,7 +811,13 @@ export function generateInsights(
   savingsBreakdown: SavingsBreakdown
 ): string[] {
   const insights: string[] = [];
-  const { grossIncome, annualExpenses, currentNetWorth = 0 } = inputs;
+  const {
+    grossIncome,
+    annualExpenses,
+    currentNetWorth = 0,
+    expectedReturn = DEFAULT_ASSUMPTIONS.expectedReturn,
+    withdrawalRate = DEFAULT_ASSUMPTIONS.withdrawalRate
+  } = inputs;
   const { employerContributions, preTaxRetirement } = savingsBreakdown;
   
   // Savings rate insights
@@ -797,8 +846,8 @@ export function generateInsights(
   // Impact insights
   if (savingsRate < 0.50) {
     const fivePercentMore = savingsRate + 0.05;
-    const currentYears = quickYearsToFI(savingsRate);
-    const newYears = quickYearsToFI(fivePercentMore);
+    const currentYears = quickYearsToFI(savingsRate, expectedReturn, withdrawalRate);
+    const newYears = quickYearsToFI(fivePercentMore, expectedReturn, withdrawalRate);
     const yearsSaved = currentYears - newYears;
     if (yearsSaved > 0 && yearsSaved < 100) {
       insights.push(
@@ -824,7 +873,8 @@ export function generateInsights(
   
   // Net worth impact
   if (currentNetWorth > 0) {
-    const headStart = yearsToFI - quickYearsToFI(savingsRate);
+    // Years saved versus starting from zero at the same savings rate
+    const headStart = quickYearsToFI(savingsRate, expectedReturn, withdrawalRate) - yearsToFI;
     if (headStart > 0.5) {
       insights.push(
         `⏰ Your existing ${formatCurrency(currentNetWorth)} gives you a ${Math.abs(headStart).toFixed(1)}-year head start on your FI journey.`
@@ -887,6 +937,16 @@ export function generateWarnings(
   
   // Tax efficiency warning
   const savingsBreakdown = calculateSavingsBreakdown(inputs);
+
+  // Consistency check: take-home pay must fund expenses plus the savings that
+  // are not taken out of the paycheck (everything except 401(k)s and match)
+  const savedFromTakeHome = savingsBreakdown.totalSavings -
+    (inputs.contribution401k ?? 0) - (inputs.roth401k ?? 0) - (inputs.employerMatch ?? 0);
+  if (netIncome > 0 && annualExpenses + savedFromTakeHome > netIncome * 1.01) {
+    warnings.push(
+      `Your expenses (${formatCurrency(annualExpenses)}) plus savings paid from take-home pay (${formatCurrency(savedFromTakeHome)}) add up to more than your take-home pay (${formatCurrency(netIncome)}). Check your numbers: years to FI uses the expenses and savings you entered.`
+    );
+  }
   if (savingsBreakdown.totalSavings > 0 && savingsBreakdown.preTaxRetirement === 0) {
     warnings.push(
       'Consider maxing out pre-tax retirement accounts (401k, Traditional IRA) for tax efficiency.'
@@ -933,17 +993,12 @@ export function calculateSavingsRate(inputs: SavingsRateInputs): SavingsRateResu
   const savingsRate = adjustedMethod?.rate ?? 
     calculateNetSavingsRate(totalSavings, netIncome);
   
-  // Calculate years to FI
-  const yearsToFI = calculateYearsToFI(
-    savingsRate,
-    currentNetWorth,
-    expectedReturn,
-    withdrawalRate
-  );
-  
   // Calculate FIRE number
   const fireNumber = annualExpenses / withdrawalRate;
   
+  // Years to FI from your actual savings, net worth and expenses (real terms)
+  const yearsToFI = yearsToTarget(currentNetWorth, totalSavings, fireNumber, expectedReturn);
+
   // Already FI?
   const alreadyFI = currentNetWorth >= fireNumber;
   
@@ -954,7 +1009,7 @@ export function calculateSavingsRate(inputs: SavingsRateInputs): SavingsRateResu
   // Calculate savings needed for next tier
   let savingsToNextTier = 0;
   if (nextTier) {
-    const incomeForCalculation = netIncome + savingsBreakdown.preTaxRetirement;
+    const incomeForCalculation = adjustedIncomeBase(inputs);
     const currentSavingsNeeded = savingsRate * incomeForCalculation;
     const nextTierSavingsNeeded = nextTier.rate * incomeForCalculation;
     savingsToNextTier = nextTierSavingsNeeded - currentSavingsNeeded;

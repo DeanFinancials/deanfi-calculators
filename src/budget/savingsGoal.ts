@@ -44,7 +44,11 @@ export interface SavingsGoalInputs {
   goalAmount: number;
   /** Current savings toward this goal (optional, defaults to 0) */
   currentSavings?: number;
-  /** Number of years to reach the goal */
+  /**
+   * Number of years to reach the goal. The timeline is rounded to the nearest
+   * whole contribution period (e.g. 2.5 years of monthly contributions = 30
+   * periods; 2.4 years of annual contributions = 2 periods).
+   */
   yearsToGoal: number;
   /** Expected annual return rate as percentage (e.g., 5 for 5%) */
   expectedReturnRate: number;
@@ -186,8 +190,8 @@ export function getContributionPeriodsPerYear(frequency: ContributionFrequency):
  *   goalType: 'home-down-payment'
  * });
  * 
- * console.log(result.monthlyContribution); // ~$641
- * console.log(result.totalReturns); // ~$6,500
+ * console.log(result.monthlyContribution); // ~$620
+ * console.log(result.totalReturns); // ~$7,800
  * ```
  */
 export function calculateSavingsGoal(inputs: SavingsGoalInputs): SavingsGoalResult {
@@ -210,98 +214,70 @@ export function calculateSavingsGoal(inputs: SavingsGoalInputs): SavingsGoalResu
     return createAlreadyAchievedResult(goalAmount, currentSavings, expectedReturnRate, compoundingFrequency);
   }
 
-  const r = expectedReturnRate / 100;
-  const n = getPeriodsPerYear(compoundingFrequency);
+  // One consistent model drives the required contribution, the yearly
+  // progress, the milestones and the scenarios: contributions at the end of
+  // each contribution period, growing at the rate implied by the compounding
+  // frequency. The "Recommended" projection therefore lands exactly on the goal.
   const contributionPeriodsPerYear = getContributionPeriodsPerYear(contributionFrequency);
-  const t = yearsToGoal;
-  
-  // Amount still needed
-  const amountNeeded = goalAmount - currentSavings;
-  
-  // Future value of current savings (if no additional contributions)
-  let futureValueOfCurrent: number;
-  if (compoundingFrequency === 'continuously') {
-    futureValueOfCurrent = currentSavings * Math.exp(r * t);
-  } else {
-    futureValueOfCurrent = currentSavings * Math.pow(1 + r / n, n * t);
+  const periodRate = getContributionPeriodRate(expectedReturnRate, compoundingFrequency, contributionPeriodsPerYear);
+  const totalPeriods = Math.max(1, Math.round(yearsToGoal * contributionPeriodsPerYear));
+  const growth = Math.pow(1 + periodRate, totalPeriods);
+
+  // Growth on current savings alone reaches the goal: no contributions needed
+  if (currentSavings * growth >= goalAmount) {
+    return createOnTrackResult(
+      goalAmount,
+      currentSavings,
+      periodRate,
+      contributionPeriodsPerYear,
+      totalPeriods,
+      calculateEffectiveAnnualRate(expectedReturnRate, compoundingFrequency)
+    );
   }
-  
-  // Calculate required periodic contribution
-  // Using the future value of annuity formula, solved for PMT
-  let requiredContribution: number;
-  let monthlyContribution: number;
-  
-  if (r === 0) {
-    // No growth - simple division
-    requiredContribution = (goalAmount - currentSavings) / (yearsToGoal * contributionPeriodsPerYear);
-    monthlyContribution = requiredContribution * (contributionPeriodsPerYear / 12);
-  } else if (compoundingFrequency === 'continuously') {
-    // Approximate for continuous compounding
-    // Using monthly contributions as base calculation
-    const monthlyRate = r / 12;
-    const totalMonths = t * 12;
-    const fvFactor = (Math.exp(r * t) - 1) / (Math.exp(monthlyRate) - 1) * Math.exp(monthlyRate);
-    const amountFromContributionsNeeded = goalAmount - futureValueOfCurrent;
-    monthlyContribution = amountFromContributionsNeeded / fvFactor;
-    requiredContribution = monthlyContribution * (12 / contributionPeriodsPerYear);
-  } else {
-    // Standard discrete compounding
-    const ratePerContributionPeriod = r / contributionPeriodsPerYear;
-    const totalContributionPeriods = contributionPeriodsPerYear * t;
-    
-    // FV of annuity factor: ((1 + r)^n - 1) / r
-    const fvAnnuityFactor = (Math.pow(1 + ratePerContributionPeriod, totalContributionPeriods) - 1) / ratePerContributionPeriod;
-    
-    // Amount contributions need to grow to (goal minus future value of current savings)
-    const amountFromContributionsNeeded = goalAmount - futureValueOfCurrent;
-    
-    requiredContribution = amountFromContributionsNeeded / fvAnnuityFactor;
-    monthlyContribution = requiredContribution * (contributionPeriodsPerYear / 12);
-  }
-  
-  // Ensure non-negative (in case current savings already exceed goal)
+
+  let requiredContribution =
+    periodRate === 0
+      ? (goalAmount - currentSavings) / totalPeriods
+      : ((goalAmount - currentSavings * growth) * periodRate) / (growth - 1);
   requiredContribution = Math.max(0, requiredContribution);
-  monthlyContribution = Math.max(0, monthlyContribution);
-  
+  const monthlyContribution = requiredContribution * (contributionPeriodsPerYear / 12);
+
   const annualContribution = monthlyContribution * 12;
-  const totalContributions = currentSavings + (annualContribution * yearsToGoal);
+  const totalContributions = currentSavings + requiredContribution * totalPeriods;
   const totalReturns = goalAmount - totalContributions;
   const effectiveAnnualRate = calculateEffectiveAnnualRate(expectedReturnRate, compoundingFrequency);
-  
+
   // Calculate contribution vs return percentages
   const contributionPercentage = (totalContributions / goalAmount) * 100;
   const returnPercentage = (totalReturns / goalAmount) * 100;
-  
-  // Generate year-by-year progress
+
   const yearlyProgress = calculateYearlyProgress(
     currentSavings,
-    monthlyContribution,
-    expectedReturnRate,
-    compoundingFrequency,
-    yearsToGoal,
+    requiredContribution,
+    periodRate,
+    contributionPeriodsPerYear,
+    totalPeriods,
     goalAmount
   );
-  
-  // Calculate milestones
+
   const milestones = calculateMilestones(
     currentSavings,
-    monthlyContribution,
-    expectedReturnRate,
-    compoundingFrequency,
-    yearsToGoal,
+    requiredContribution,
+    periodRate,
+    contributionPeriodsPerYear,
+    totalPeriods,
     goalAmount
   );
-  
-  // Generate scenarios for comparison
+
   const scenarios = generateScenarios(
     goalAmount,
     currentSavings,
-    yearsToGoal,
-    expectedReturnRate,
-    compoundingFrequency,
-    monthlyContribution
+    requiredContribution,
+    periodRate,
+    contributionPeriodsPerYear,
+    totalPeriods
   );
-  
+
   // Check if goal is achievable
   const isAchievable = requiredContribution > 0 && isFinite(requiredContribution);
   let warning: string | undefined;
@@ -326,6 +302,38 @@ export function calculateSavingsGoal(inputs: SavingsGoalInputs): SavingsGoalResu
     scenarios,
     isAchievable,
     warning,
+  };
+}
+
+/**
+ * Create result for when current savings will grow past the goal on their own
+ */
+function createOnTrackResult(
+  goalAmount: number,
+  currentSavings: number,
+  periodRate: number,
+  periodsPerYear: number,
+  totalPeriods: number,
+  effectiveAnnualRate: number
+): SavingsGoalResult {
+  const projectedBalance = simulateBalance(currentSavings, 0, periodRate, totalPeriods);
+  const totalReturns = projectedBalance - currentSavings;
+  return {
+    requiredContribution: 0,
+    monthlyContribution: 0,
+    annualContribution: 0,
+    totalContributions: currentSavings,
+    totalReturns,
+    projectedBalance,
+    effectiveAnnualRate,
+    contributionPercentage: (currentSavings / projectedBalance) * 100,
+    returnPercentage: (totalReturns / projectedBalance) * 100,
+    yearlyProgress: calculateYearlyProgress(currentSavings, 0, periodRate, periodsPerYear, totalPeriods, goalAmount),
+    milestones: calculateMilestones(currentSavings, 0, periodRate, periodsPerYear, totalPeriods, goalAmount),
+    // Contribution multiples of $0 would all be identical
+    scenarios: [],
+    isAchievable: true,
+    warning: 'You are on track: your current savings will grow past your goal without additional contributions.',
   };
 }
 
@@ -371,61 +379,75 @@ function createAlreadyAchievedResult(
 }
 
 /**
- * Calculate year-by-year progress toward goal
+ * Growth rate per contribution period implied by the nominal annual rate and
+ * compounding frequency, e.g. monthly contributions with daily compounding
+ * earn (1 + r/365)^(365/12) - 1 per month.
+ */
+function getContributionPeriodRate(
+  annualRatePercent: number,
+  compoundingFrequency: CompoundingFrequency,
+  contributionPeriodsPerYear: number
+): number {
+  const r = annualRatePercent / 100;
+  if (r === 0) return 0;
+  if (compoundingFrequency === 'continuously') {
+    return Math.exp(r / contributionPeriodsPerYear) - 1;
+  }
+  const n = getPeriodsPerYear(compoundingFrequency);
+  return Math.pow(1 + r / n, n / contributionPeriodsPerYear) - 1;
+}
+
+/**
+ * Simulate the balance period by period (contribution at end of each period).
+ * Calls onPeriod after each period with the running totals.
+ */
+function simulateBalance(
+  currentSavings: number,
+  contributionPerPeriod: number,
+  periodRate: number,
+  totalPeriods: number,
+  onPeriod?: (period: number, balance: number, contribution: number, interest: number) => void
+): number {
+  let balance = currentSavings;
+  for (let period = 1; period <= totalPeriods; period++) {
+    const interest = balance * periodRate;
+    balance += interest + contributionPerPeriod;
+    onPeriod?.(period, balance, contributionPerPeriod, interest);
+  }
+  return balance;
+}
+
+/**
+ * Calculate year-by-year progress toward goal. A final partial year is
+ * included when the timeline isn't a whole number of years.
  */
 function calculateYearlyProgress(
   currentSavings: number,
-  monthlyContribution: number,
-  annualRate: number,
-  compoundingFrequency: CompoundingFrequency,
-  years: number,
+  contributionPerPeriod: number,
+  periodRate: number,
+  periodsPerYear: number,
+  totalPeriods: number,
   goalAmount: number
 ): YearlyProgress[] {
   const progress: YearlyProgress[] = [];
-  const r = annualRate / 100;
-  const n = compoundingFrequency === 'continuously' ? 12 : getPeriodsPerYear(compoundingFrequency);
-  
-  let runningBalance = currentSavings;
+  const totalYears = totalPeriods / periodsPerYear;
   let totalContributionsAccum = currentSavings;
   let totalReturnsAccum = 0;
-  
-  // Expected balance at each year for on-track calculation
-  const expectedBalanceAtYear = (year: number): number => {
-    return goalAmount * (year / years);
-  };
-  
-  for (let year = 1; year <= years; year++) {
-    let yearlyContribution = 0;
-    let yearlyReturns = 0;
-    
-    if (compoundingFrequency === 'continuously') {
-      // Simplified continuous with monthly contributions
-      for (let month = 1; month <= 12; month++) {
-        runningBalance += monthlyContribution;
-        yearlyContribution += monthlyContribution;
-        const monthlyReturn = runningBalance * (r / 12);
-        runningBalance += monthlyReturn;
-        yearlyReturns += monthlyReturn;
-      }
-    } else {
-      const ratePerPeriod = r / n;
-      const contributionsPerPeriod = (monthlyContribution * 12) / n;
-      
-      for (let period = 0; period < n; period++) {
-        runningBalance += contributionsPerPeriod;
-        yearlyContribution += contributionsPerPeriod;
-        const periodReturn = runningBalance * ratePerPeriod;
-        runningBalance += periodReturn;
-        yearlyReturns += periodReturn;
-      }
-    }
-    
+  let yearlyContribution = 0;
+  let yearlyReturns = 0;
+
+  simulateBalance(currentSavings, contributionPerPeriod, periodRate, totalPeriods, (period, balance, contribution, interest) => {
+    yearlyContribution += contribution;
+    yearlyReturns += interest;
+    if (period % periodsPerYear !== 0 && period !== totalPeriods) return;
+
+    const year = period / periodsPerYear;
     totalContributionsAccum += yearlyContribution;
     totalReturnsAccum += yearlyReturns;
-    
-    const percentComplete = (runningBalance / goalAmount) * 100;
-    const expectedPercent = (year / years) * 100;
-    
+
+    // Compare to linear progress toward the goal
+    const percentComplete = (balance / goalAmount) * 100;
+    const expectedPercent = (year / totalYears) * 100;
     let status: 'on-track' | 'ahead' | 'behind';
     if (Math.abs(percentComplete - expectedPercent) < 2) {
       status = 'on-track';
@@ -434,10 +456,10 @@ function calculateYearlyProgress(
     } else {
       status = 'behind';
     }
-    
+
     progress.push({
-      year,
-      balance: runningBalance,
+      year: Math.round(year * 100) / 100,
+      balance,
       contributions: yearlyContribution,
       returns: yearlyReturns,
       totalContributions: totalContributionsAccum,
@@ -445,77 +467,53 @@ function calculateYearlyProgress(
       percentComplete: Math.min(percentComplete, 100),
       status,
     });
-  }
-  
+    yearlyContribution = 0;
+    yearlyReturns = 0;
+  });
+
   return progress;
 }
 
 /**
- * Calculate milestone achievements
+ * Calculate when each milestone (25/50/75/100%) is reached
  */
 function calculateMilestones(
   currentSavings: number,
-  monthlyContribution: number,
-  annualRate: number,
-  compoundingFrequency: CompoundingFrequency,
-  years: number,
+  contributionPerPeriod: number,
+  periodRate: number,
+  periodsPerYear: number,
+  totalPeriods: number,
   goalAmount: number
 ): GoalMilestone[] {
   const milestones: GoalMilestone[] = [];
   const milestonePercentages = [25, 50, 75, 100];
-  const r = annualRate / 100;
-  
-  let runningBalance = currentSavings;
-  const totalMonths = years * 12;
-  
-  // Check if any milestones are already achieved
+  // Tolerance so floating-point rounding doesn't hide the 100% milestone
+  const tolerance = goalAmount * 1e-9;
+
+  const pending: number[] = [];
   for (const pct of milestonePercentages) {
-    const milestoneAmount = goalAmount * (pct / 100);
-    if (currentSavings >= milestoneAmount) {
+    const amount = goalAmount * (pct / 100);
+    if (currentSavings >= amount) {
+      milestones.push({ percentage: pct, amount, yearReached: 0, monthReached: 1 });
+    } else {
+      pending.push(pct);
+    }
+  }
+
+  simulateBalance(currentSavings, contributionPerPeriod, periodRate, totalPeriods, (period, balance) => {
+    while (pending.length > 0 && balance + tolerance >= goalAmount * (pending[0] / 100)) {
+      const pct = pending.shift() as number;
+      const elapsedMonths = Math.max(1, Math.ceil((period * 12) / periodsPerYear - 1e-9));
       milestones.push({
         percentage: pct,
-        amount: milestoneAmount,
-        yearReached: 0,
-        monthReached: 1,
+        amount: goalAmount * (pct / 100),
+        yearReached: Math.ceil(elapsedMonths / 12),
+        monthReached: ((elapsedMonths - 1) % 12) + 1,
       });
     }
-  }
-  
-  // Track remaining milestones
-  const remainingMilestones = milestonePercentages.filter(
-    pct => !milestones.some(m => m.percentage === pct)
-  );
-  
-  // Simulate month by month
-  runningBalance = currentSavings;
-  for (let month = 1; month <= totalMonths && remainingMilestones.length > 0; month++) {
-    // Add monthly contribution
-    runningBalance += monthlyContribution;
-    
-    // Add monthly return
-    const monthlyRate = r / 12;
-    runningBalance += runningBalance * monthlyRate;
-    
-    // Check for milestone achievements
-    for (let i = remainingMilestones.length - 1; i >= 0; i--) {
-      const pct = remainingMilestones[i];
-      const milestoneAmount = goalAmount * (pct / 100);
-      
-      if (runningBalance >= milestoneAmount) {
-        milestones.push({
-          percentage: pct,
-          amount: milestoneAmount,
-          yearReached: Math.ceil(month / 12),
-          monthReached: ((month - 1) % 12) + 1,
-        });
-        remainingMilestones.splice(i, 1);
-      }
-    }
-  }
-  
-  // Sort by percentage
+  });
+
   milestones.sort((a, b) => a.percentage - b.percentage);
-  
   return milestones;
 }
 
@@ -525,16 +523,12 @@ function calculateMilestones(
 function generateScenarios(
   goalAmount: number,
   currentSavings: number,
-  years: number,
-  annualRate: number,
-  compoundingFrequency: CompoundingFrequency,
-  baselineMonthlyContribution: number
+  baselineContributionPerPeriod: number,
+  periodRate: number,
+  periodsPerYear: number,
+  totalPeriods: number
 ): SavingsScenario[] {
   const scenarios: SavingsScenario[] = [];
-  const r = annualRate / 100;
-  const n = getPeriodsPerYear(compoundingFrequency);
-  
-  // Different contribution levels to compare
   const contributionMultipliers = [
     { label: '50% less', multiplier: 0.5 },
     { label: '25% less', multiplier: 0.75 },
@@ -542,38 +536,23 @@ function generateScenarios(
     { label: '25% more', multiplier: 1.25 },
     { label: '50% more', multiplier: 1.5 },
   ];
-  
+
   for (const { label, multiplier } of contributionMultipliers) {
-    const monthlyContribution = baselineMonthlyContribution * multiplier;
-    const annualContribution = monthlyContribution * 12;
-    
-    // Calculate final balance with this contribution level
-    let balance = currentSavings;
-    if (compoundingFrequency === 'continuously') {
-      // Approximate for continuous
-      for (let year = 0; year < years; year++) {
-        balance = (balance + annualContribution) * Math.exp(r);
-      }
-    } else {
-      const ratePerPeriod = r / n;
-      const contributionsPerPeriod = annualContribution / n;
-      
-      for (let period = 0; period < n * years; period++) {
-        balance += contributionsPerPeriod;
-        balance *= (1 + ratePerPeriod);
-      }
-    }
-    
+    const contributionPerPeriod = baselineContributionPerPeriod * multiplier;
+    const annualContribution = contributionPerPeriod * periodsPerYear;
+    const finalBalance = simulateBalance(currentSavings, contributionPerPeriod, periodRate, totalPeriods);
+
     scenarios.push({
       label,
-      monthlyContribution,
+      monthlyContribution: annualContribution / 12,
       annualContribution,
-      finalBalance: balance,
-      goalMet: balance >= goalAmount,
-      difference: balance - goalAmount,
+      finalBalance,
+      // Tolerance so floating-point rounding doesn't mark the exact plan as short
+      goalMet: finalBalance >= goalAmount * (1 - 1e-9),
+      difference: finalBalance - goalAmount,
     });
   }
-  
+
   return scenarios;
 }
 
@@ -593,7 +572,7 @@ function generateScenarios(
  * @example
  * ```typescript
  * const result = calculateTimeToGoal(50000, 5000, 500, 6);
- * console.log(result); // { years: 6, months: 3, totalMonths: 75 }
+ * console.log(result); // { years: 6, months: 0, totalMonths: 72, achievable: true }
  * ```
  */
 export function calculateTimeToGoal(
@@ -611,20 +590,21 @@ export function calculateTimeToGoal(
     return { years: Infinity, months: 0, totalMonths: Infinity, achievable: false };
   }
   
-  const r = expectedReturnRate / 100;
-  const monthlyRate = r / 12;
+  // Same end-of-period model as calculateSavingsGoal: each month earns
+  // interest at the rate implied by compoundingFrequency, then the
+  // contribution is added
+  const monthlyRate = getContributionPeriodRate(expectedReturnRate, compoundingFrequency, 12);
   
   let balance = currentSavings;
   let months = 0;
   const maxMonths = 100 * 12; // 100 years max
   
   while (balance < goalAmount && months < maxMonths) {
-    balance += monthlyContribution;
-    balance *= (1 + monthlyRate);
+    balance = balance * (1 + monthlyRate) + monthlyContribution;
     months++;
   }
   
-  if (months >= maxMonths) {
+  if (balance < goalAmount) {
     return { years: Infinity, months: 0, totalMonths: Infinity, achievable: false };
   }
   

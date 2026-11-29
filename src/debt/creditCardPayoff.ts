@@ -20,6 +20,8 @@ export interface PayoffScenario {
   monthlyPayment: number;
   payoffDate: Date;
   monthlySnapshots: MonthlySnapshot[];
+  /** False when the balance is not paid off within the 600-month (50-year) cap */
+  paidOff: boolean;
 }
 
 export interface MonthlySnapshot {
@@ -37,9 +39,9 @@ export interface MonthlySnapshot {
  * Formula each month:
  * - Interest charge = balance × (APR / 12)
  * - New balance = balance + interest
- * - Minimum payment = max(balance × min%, floor)
- * - Principal = payment - interest
- * - New balance = balance - principal
+ * - Minimum payment = max(new balance × min%, floor), capped at new balance
+ * - New balance = new balance - payment
+ * - Principal portion = payment - interest
  * 
  * @param inputs - Credit card parameters
  * @param fixedPayment - Optional fixed monthly payment (if not using minimums)
@@ -52,10 +54,11 @@ export function calculateCreditCardPayoff(
   const monthlyRate = inputs.interestRate / 100 / 12;
   let balance = inputs.balance;
   let totalInterestPaid = 0;
+  let totalPaid = 0;
   const monthlySnapshots: MonthlySnapshot[] = [];
   let month = 0;
   
-  const isMinimumOnly = !fixedPayment;
+  const isMinimumOnly = fixedPayment === undefined;
   let strategy: PayoffScenario['strategy'];
   
   if (isMinimumOnly) {
@@ -83,12 +86,13 @@ export function calculateCreditCardPayoff(
       payment = Math.min(fixedPayment!, balance);
     }
     
-    // Calculate principal portion
+    // Principal portion (interest was already added to the balance above)
     const principal = payment - interestCharge;
     
     // Update balance
-    balance -= principal;
+    balance -= payment;
     totalInterestPaid += interestCharge;
+    totalPaid += payment;
     
     monthlySnapshots.push({
       month,
@@ -103,8 +107,7 @@ export function calculateCreditCardPayoff(
   const payoffDate = new Date();
   payoffDate.setMonth(payoffDate.getMonth() + month);
   
-  const totalPaid = inputs.balance + totalInterestPaid;
-  const avgMonthlyPayment = totalPaid / month;
+  const avgMonthlyPayment = month > 0 ? totalPaid / month : 0;
   
   return {
     strategy,
@@ -113,7 +116,8 @@ export function calculateCreditCardPayoff(
     totalPaid: Math.round(totalPaid),
     monthlyPayment: Math.round(avgMonthlyPayment),
     payoffDate,
-    monthlySnapshots
+    monthlySnapshots,
+    paidOff: balance <= 0.01
   };
 }
 

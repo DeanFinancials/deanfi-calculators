@@ -161,6 +161,8 @@ export interface PartTimeIncomeScenario {
   monthlyIncome: number;
   /** How much earlier you can coast with this income */
   yearsEarlierToCoast: number;
+  /** True when the base plan can't coast before retirement but this scenario can */
+  makesCoastReachable?: boolean;
   /** New coast age with part-time income */
   newCoastAge: number;
   /** Total part-time income earned until retirement */
@@ -620,7 +622,9 @@ export function calculateWhenCanICoast(
     // Iteratively find when portfolio meets coast number
     let balance = currentSavings;
     let years = 0;
-    const maxYears = targetRetirementAge - currentAge;
+    // Coasting must start before retirement: reaching the line only at the
+    // retirement age itself (where it equals the FIRE number) is not coasting
+    const maxYears = targetRetirementAge - currentAge - 1;
 
     while (years < maxYears) {
       years++;
@@ -655,7 +659,8 @@ export function calculateWhenCanICoast(
   // With contributions, find when portfolio crosses coast number line
   let balance = currentSavings;
   let years = 0;
-  const maxYears = targetRetirementAge - currentAge;
+  // Coast age must be before the retirement age (see above)
+  const maxYears = targetRetirementAge - currentAge - 1;
 
   while (years < maxYears) {
     years++;
@@ -677,13 +682,13 @@ export function calculateWhenCanICoast(
     }
   }
 
-  // Should reach coast before retirement with contributions
+  // Contributions were not enough to reach the coast line before retirement
   return {
-    coastAge: currentAge + years,
-    yearsToCoast: years,
-    portfolioAtCoastAge: balance,
+    coastAge: Infinity,
+    yearsToCoast: Infinity,
+    portfolioAtCoastAge: 0,
     alreadyCoastFIRE: false,
-    coastYear: currentYear + years
+    coastYear: Infinity
   };
 }
 
@@ -699,14 +704,12 @@ export function analyzeCoastAgesByRetirement(
     currentAge,
     currentSavings,
     annualExpenses,
-    monthlySavings = 0,
     expectedReturn = COAST_FIRE_DEFAULTS.expectedReturn,
     inflationRate = COAST_FIRE_DEFAULTS.inflationRate,
     safeWithdrawalRate = COAST_FIRE_DEFAULTS.safeWithdrawalRate
   } = inputs;
 
   const realReturn = calculateRealReturn(expectedReturn, inflationRate);
-  const annualContribution = monthlySavings * 12;
 
   return retirementAges
     .filter(age => age > currentAge)
@@ -716,21 +719,8 @@ export function analyzeCoastAgesByRetirement(
       const coastNumberToday = calculateCoastFIRENumber(fireNumber, yearsToRetirement, realReturn);
       const alreadyAchieved = currentSavings >= coastNumberToday;
 
-      // Find years to coast
-      let yearsToCoast = 0;
-      if (!alreadyAchieved) {
-        let balance = currentSavings;
-        while (yearsToCoast < yearsToRetirement) {
-          yearsToCoast++;
-          balance = balance * (1 + realReturn) + annualContribution;
-          const coastNumberAtAge = calculateCoastFIRENumber(
-            fireNumber,
-            retirementAge - (currentAge + yearsToCoast),
-            realReturn
-          );
-          if (balance >= coastNumberAtAge) break;
-        }
-      }
+      // Find years to coast (same rule as calculateWhenCanICoast; Infinity if unreachable)
+      const yearsToCoast = calculateWhenCanICoast({ ...inputs, targetRetirementAge: retirementAge }).yearsToCoast;
 
       return {
         retirementAge,
@@ -841,12 +831,6 @@ export function generateCoastFIREProjections(
       ? partTimeIncome
       : 0;
 
-    // Check if we've reached optimal coast age
-    if (age >= optimalCoastAge && !hasReachedOptimalCoastAge) {
-      hasReachedOptimalCoastAge = true;
-      balanceCoastingFromOptimal = balanceWithContributions;
-    }
-
     // Apply growth for all trajectories (after year 0)
     if (year > 0) {
       // Trajectory 1: Continue saving
@@ -863,6 +847,13 @@ export function generateCoastFIREProjections(
         // Before coast age, same as with contributions
         balanceCoastingFromOptimal = balanceCoastingFromOptimal * (1 + realReturn) + annualContribution;
       }
+    }
+
+    // Coasting starts after the coast-age year's contribution, which is the
+    // balance calculateWhenCanICoast tested against the coast line
+    if (age >= optimalCoastAge && !hasReachedOptimalCoastAge) {
+      hasReachedOptimalCoastAge = true;
+      balanceCoastingFromOptimal = balanceWithContributions;
     }
 
     const coastAchieved = balanceWithContributions >= coastNumberAtAge;
@@ -935,11 +926,18 @@ export function generatePartTimeIncomeScenarios(
     const yearsOfPartTimeWork = Math.max(0, targetRetirementAge - newCoastAge);
     const totalPartTimeEarnings = yearsOfPartTimeWork * annualIncome;
 
+    // Unreachable plans have Infinity coast ages; keep the difference finite
+    const makesCoastReachable = !Number.isFinite(baseCoastAge) && Number.isFinite(newCoastAge);
+    const yearsEarlierToCoast = Number.isFinite(baseCoastAge) && Number.isFinite(newCoastAge)
+      ? Math.max(0, baseCoastAge - newCoastAge)
+      : 0;
+
     return {
       annualIncome,
       monthlyIncome: scenario.monthlyAmount,
-      yearsEarlierToCoast: Math.max(0, baseCoastAge - newCoastAge),
-      newCoastAge: Number.isFinite(newCoastAge) ? newCoastAge : baseCoastAge,
+      yearsEarlierToCoast,
+      makesCoastReachable,
+      newCoastAge,
       totalPartTimeEarnings,
       yearsOfPartTimeWork,
       description: scenario.description
@@ -970,14 +968,18 @@ export function generateRiskToleranceScenarios(
     const yearsToRetirement = targetRetirementAge - currentAge;
     const coastNumber = calculateCoastFIRENumber(fireNumber, yearsToRetirement, realReturn);
     
-    // Calculate years to coast
-    const annualContribution = monthlySavings * 12;
-    const yearsToCoast = calculateYearsToTargetWithContributions(
+    // Calculate years to coast against the moving coast line (same method
+    // as calculateWhenCanICoast), using this scenario's real return
+    const yearsToCoast = calculateWhenCanICoast({
+      currentAge,
+      targetRetirementAge,
       currentSavings,
-      annualContribution,
-      coastNumber,
-      realReturn
-    );
+      annualExpenses,
+      monthlySavings,
+      expectedReturn: realReturn,
+      inflationRate: 0,
+      safeWithdrawalRate
+    }).yearsToCoast;
 
     return {
       riskLevel,
@@ -1027,17 +1029,19 @@ export function generateCoastFIREMilestones(
     if (achieved) {
       yearAchieved = 0;
       ageAchieved = currentAge;
-    } else if (annualContribution > 0 || realReturn > 0) {
-      // Project when milestone will be achieved
-      const years = calculateYearsToTargetWithContributions(
-        currentSavings,
-        annualContribution,
-        targetAmount,
-        realReturn
-      );
-      if (Number.isFinite(years) && years < yearsToRetirement) {
-        yearAchieved = Math.ceil(years);
-        ageAchieved = currentAge + yearAchieved;
+    } else {
+      // Project when the balance reaches pct% of the coast number for that
+      // age. The coast number rises each year, so the 100% milestone matches
+      // calculateWhenCanICoast.
+      let balance = currentSavings;
+      for (let year = 1; year < yearsToRetirement; year++) {
+        balance = balance * (1 + realReturn) + annualContribution;
+        const coastNumberAtAge = calculateCoastFIRENumber(fireNumber, yearsToRetirement - year, realReturn);
+        if (balance >= coastNumberAtAge * (pct / 100)) {
+          yearAchieved = year;
+          ageAchieved = currentAge + year;
+          break;
+        }
       }
     }
 
@@ -1110,7 +1114,8 @@ export function compareRetirementAges(
         fireNumber,
         coastNumberToday,
         coastingYears,
-        coastAge: Number.isFinite(coastAge) ? coastAge : currentAge,
+        // Infinity when coasting is not reachable before this retirement age
+        coastAge,
         alreadyCoastFIRE,
         color: colors[index % colors.length]
       };
@@ -1169,7 +1174,9 @@ export function generateCoastFIREInsights(
     const doubledInputs: CoastFIREInputs = { ...inputs, monthlySavings: doubledSavings };
     const withDoubled = calculateWhenCanICoast(doubledInputs);
     
-    if (Number.isFinite(withDoubled.yearsToCoast) && withDoubled.yearsToCoast < whenCanICoast.yearsToCoast) {
+    if (Number.isFinite(withDoubled.yearsToCoast) && !Number.isFinite(whenCanICoast.yearsToCoast)) {
+      insights.push(`💰 Doubling your savings to $${doubledSavings.toLocaleString()}/month would make Coast FIRE reachable at age ${withDoubled.coastAge}.`);
+    } else if (Number.isFinite(withDoubled.yearsToCoast) && withDoubled.yearsToCoast < whenCanICoast.yearsToCoast) {
       const yearsSaved = whenCanICoast.yearsToCoast - withDoubled.yearsToCoast;
       insights.push(`💰 Doubling your savings to $${doubledSavings.toLocaleString()}/month would reach Coast FIRE ${yearsSaved.toFixed(1)} years sooner.`);
     }

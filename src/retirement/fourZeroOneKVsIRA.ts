@@ -2,10 +2,20 @@
  * 401(k) vs IRA Calculator
  * 
  * Compares tax-advantaged retirement accounts including employer match benefits.
+ *
+ * Like-for-like comparison: every account costs the same take-home pay.
+ * `monthlyContribution` is the pre-tax (Traditional) contribution. A Roth
+ * contribution is made with after-tax dollars, so the same take-home pay buys
+ * a Roth contribution of monthlyContribution × (1 − currentTaxRate).
+ * With equal costs, Traditional ends with V × (1 − retirementTaxRate) and Roth
+ * with V × (1 − currentTaxRate), so the lower of the two tax rates wins.
+ * Employer match is always pre-tax money, taxed at withdrawal. It is based on
+ * the elected contribution (monthlyContribution) for every 401(k) type, since a
+ * saver elects one deferral percentage to capture the match either way.
  */
 
 export interface AccountInputs {
-  monthlyContribution: number;
+  monthlyContribution: number; // Pre-tax (Traditional) monthly contribution; Roth gets the equal take-home-cost amount
   employerMatchPercentage: number; // e.g., 50 for 50% match
   employerMatchCap: number; // Cap as percentage of salary, e.g., 6 for 6% of salary
   annualSalary: number;
@@ -13,6 +23,28 @@ export interface AccountInputs {
   expectedReturn: number; // Annual return percentage
   currentTaxRate: number; // Current tax bracket percentage
   retirementTaxRate: number; // Expected tax rate in retirement
+  age?: number; // Optional current age; selects the catch-up deferral limit used for the match
+}
+
+/** 2026 401(k) elective deferral limits (IRS Notice 2025-67) */
+export const DEFERRAL_LIMITS_2026 = {
+  base: 24500,
+  catchUp50: 8000, // Ages 50+
+  superCatchUp60to63: 11250, // Ages 60-63 (instead of the age-50 catch-up)
+};
+
+/** 2026 401(a)(17) compensation limit: salary above this is ignored for the match */
+export const COMPENSATION_LIMIT_2026 = 360000;
+
+/**
+ * Annual 401(k) elective deferral limit for an age (base limit if age unknown)
+ */
+export function getDeferralLimit(age?: number): number {
+  const { base, catchUp50, superCatchUp60to63 } = DEFERRAL_LIMITS_2026;
+  if (age === undefined) return base;
+  if (age >= 60 && age <= 63) return base + superCatchUp60to63;
+  if (age >= 50) return base + catchUp50;
+  return base;
 }
 
 export interface AccountComparison {
@@ -45,20 +77,53 @@ function calculateFutureValue(
   return monthlyContribution * (((1 + monthlyReturn) ** months - 1) / monthlyReturn);
 }
 
+type EmployerMatchInputs = Pick<
+  AccountInputs,
+  'annualSalary' | 'employerMatchCap' | 'employerMatchPercentage' | 'age'
+>;
+
+/**
+ * Monthly employer match for an elected monthly contribution
+ *
+ * Pay above the 401(a)(17) limit and deferrals above the 402(g) limit
+ * (including catch-up) cannot be matched.
+ */
+function getMonthlyEmployerMatch(
+  inputs: EmployerMatchInputs,
+  electedMonthlyContribution: number
+): number {
+  const monthlySalary = Math.min(inputs.annualSalary, COMPENSATION_LIMIT_2026) / 12;
+  const monthlyDeferral = Math.min(electedMonthlyContribution, getDeferralLimit(inputs.age) / 12);
+  if (monthlySalary <= 0 || monthlyDeferral <= 0) {
+    return 0;
+  }
+  return monthlySalary *
+    (Math.min(inputs.employerMatchCap, monthlyDeferral / monthlySalary * 100) / 100) *
+    (inputs.employerMatchPercentage / 100);
+}
+
+/**
+ * Most the employer will match in a year, if the employee contributes enough
+ * (capped by the match formula, the 401(a)(17) pay limit and the deferral limit)
+ *
+ * @param inputs - Salary, match rate, match cap and optional age
+ * @returns Maximum annual employer match
+ */
+export function getMaxAnnualEmployerMatch(inputs: EmployerMatchInputs): number {
+  return getMonthlyEmployerMatch(inputs, Infinity) * 12;
+}
+
 /**
  * Calculate employer match amount
- * 
+ *
  * @param inputs - Account inputs
- * @returns Total employer match over the period
+ * @returns Future value of the employer match over the period
  */
-function calculateEmployerMatch(inputs: AccountInputs): number {
-  const monthlyMatch = (inputs.annualSalary / 12) * 
-    (Math.min(inputs.employerMatchCap, inputs.monthlyContribution / (inputs.annualSalary / 12) * 100) / 100) * 
-    (inputs.employerMatchPercentage / 100);
-  
+function calculateEmployerMatch(inputs: AccountInputs, electedMonthlyContribution: number): number {
+  const monthlyMatch = getMonthlyEmployerMatch(inputs, electedMonthlyContribution);
   const monthlyReturn = inputs.expectedReturn / 100 / 12;
   const months = inputs.years * 12;
-  
+
   return calculateFutureValue(monthlyMatch, monthlyReturn, months);
 }
 
@@ -76,35 +141,44 @@ export function calculateAccount(
   const monthlyReturn = inputs.expectedReturn / 100 / 12;
   const months = inputs.years * 12;
   
+  const isTraditional = accountType.includes('Traditional');
+  const isRoth = accountType.includes('Roth');
+
+  // Same take-home cost: a Roth contribution is the after-tax equivalent
+  const monthlyDeferral = isRoth
+    ? inputs.monthlyContribution * (1 - inputs.currentTaxRate / 100)
+    : inputs.monthlyContribution;
+
   // Calculate employee contributions future value
   const employeeContributionValue = calculateFutureValue(
-    inputs.monthlyContribution,
+    monthlyDeferral,
     monthlyReturn,
     months
   );
   
   // Calculate employer match (only for 401k)
   const is401k = accountType.includes('401k');
-  const employerMatchValue = is401k ? calculateEmployerMatch(inputs) : 0;
+  const employerMatchValue = is401k
+    ? calculateEmployerMatch(inputs, inputs.monthlyContribution)
+    : 0;
   
   const retirementValue = employeeContributionValue + employerMatchValue;
-  const totalContributions = inputs.monthlyContribution * months;
+  const totalContributions = monthlyDeferral * months;
   
   // Calculate tax implications
-  const isTraditional = accountType.includes('Traditional');
-  const isRoth = accountType.includes('Roth');
-  
   let currentTaxSavings = 0;
   let afterTaxValue = retirementValue;
+  const retirementTaxFactor = 1 - inputs.retirementTaxRate / 100;
   
   if (isTraditional) {
     // Traditional: Tax deduction now, taxes in retirement
     currentTaxSavings = totalContributions * (inputs.currentTaxRate / 100);
-    afterTaxValue = retirementValue * (1 - inputs.retirementTaxRate / 100);
+    afterTaxValue = retirementValue * retirementTaxFactor;
   } else if (isRoth) {
-    // Roth: No deduction now, tax-free in retirement
+    // Roth: No deduction now, tax-free in retirement. Employer match is
+    // pre-tax money and is taxed when withdrawn.
     currentTaxSavings = 0;
-    afterTaxValue = retirementValue; // Tax-free withdrawals
+    afterTaxValue = employeeContributionValue + employerMatchValue * retirementTaxFactor;
   }
   
   return {

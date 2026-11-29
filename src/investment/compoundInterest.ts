@@ -4,8 +4,9 @@
  * Calculates compound interest growth with optional regular contributions.
  * Supports multiple compounding frequencies including continuous compounding.
  * 
- * Formula (discrete): A = P(1 + r/n)^(nt) + PMT × (((1 + r/n)^(nt) - 1) / (r/n))
- * Formula (continuous): A = Pe^(rt)
+ * Formula (discrete, principal only): A = P(1 + r/n)^(nt)
+ * Formula (continuous, principal only): A = Pe^(rt)
+ * Monthly contributions are simulated month by month (see calculateCompoundInterest).
  * 
  * Where:
  * - A = Final amount
@@ -177,99 +178,89 @@ export function calculateCompoundInterest(
   } = inputs;
 
   // Validate inputs
+  if (![principal, annualRate, years, monthlyContribution].every(Number.isFinite)) {
+    throw new Error('All inputs must be finite numbers');
+  }
   if (principal < 0) throw new Error('Principal cannot be negative');
   if (annualRate < 0) throw new Error('Interest rate cannot be negative');
   if (years <= 0) throw new Error('Years must be positive');
   if (monthlyContribution < 0) throw new Error('Monthly contribution cannot be negative');
 
   const r = annualRate / 100; // Convert percentage to decimal
-  const PMT = monthlyContribution * 12; // Annual contribution
   const yearlyBreakdown: YearlyBreakdown[] = [];
-  
-  let finalBalance: number;
 
-  // Handle continuous compounding separately
-  if (compoundingFrequency === 'continuously') {
-    // Continuous compounding with contributions approximated
-    let runningBalance = principal;
-    let totalContributionsAccum = principal;
-    let totalInterestAccum = 0;
+  // Contributions are made monthly (as the input name says), independent of
+  // the compounding frequency. The simulation steps month by month:
+  // - monthly/daily/continuous compounding: the balance grows by the
+  //   compounding factor for one month ((1 + r/n)^(n/12) or e^(r/12)).
+  // - quarterly/semi-annual/annual compounding: interest accrues as simple
+  //   interest on the balance each month and is credited (compounded) at the
+  //   end of each compounding period, the way banks credit interest.
+  // With no contributions both approaches give exactly P(1 + r/n)^(nt).
+  // Fractional years are supported: the final partial year gets its own row.
+  const n = getPeriodsPerYear(compoundingFrequency);
+  const totalMonths = Math.max(1, Math.round(years * 12));
+  const monthsPerPeriod = n < 12 ? 12 / n : 0;
+  const monthlyGrowth =
+    compoundingFrequency === 'continuously'
+      ? Math.exp(r / 12)
+      : n >= 12
+        ? Math.pow(1 + r / n, n / 12)
+        : 1;
 
-    for (let year = 1; year <= years; year++) {
-      const startBalance = runningBalance;
-      
-      // Add annual contribution (simplified for continuous)
-      const annualContribution = PMT;
-      runningBalance += annualContribution;
-      
-      // Apply continuous compounding: balance * e^r
-      const growthFactor = Math.exp(r);
-      const newBalance = runningBalance * growthFactor;
-      const interestForYear = newBalance - runningBalance;
-      
-      runningBalance = newBalance;
-      totalContributionsAccum += annualContribution;
-      totalInterestAccum += interestForYear;
+  let runningBalance = principal;
+  let pendingInterest = 0; // accrued but not yet credited (n < 12 only)
+  let totalContributionsAccum = principal;
+  let totalInterestAccum = 0;
+  let yearlyContribution = 0;
+  let yearlyInterest = 0;
 
-      yearlyBreakdown.push({
-        year,
-        balance: runningBalance,
-        contributions: annualContribution,
-        interestEarned: interestForYear,
-        totalContributions: totalContributionsAccum,
-        totalInterest: totalInterestAccum,
-      });
+  for (let month = 1; month <= totalMonths; month++) {
+    if (contributionTiming === 'beginning') {
+      runningBalance += monthlyContribution;
+      yearlyContribution += monthlyContribution;
     }
-    finalBalance = runningBalance;
-  } else {
-    // Standard discrete compounding
-    const n = getPeriodsPerYear(compoundingFrequency);
-    const ratePerPeriod = r / n;
-    const contributionsPerPeriod = PMT / n;
 
-    let runningBalance = principal;
-    let totalContributionsAccum = principal;
-    let totalInterestAccum = 0;
+    if (n >= 12) {
+      const interest = runningBalance * (monthlyGrowth - 1);
+      runningBalance += interest;
+      yearlyInterest += interest;
+    } else {
+      pendingInterest += runningBalance * (r / 12);
+    }
 
-    for (let year = 1; year <= years; year++) {
-      let yearlyContribution = 0;
-      let yearlyInterest = 0;
+    if (contributionTiming === 'end') {
+      runningBalance += monthlyContribution;
+      yearlyContribution += monthlyContribution;
+    }
 
-      for (let period = 0; period < n; period++) {
-        // Beginning of period contribution
-        if (contributionTiming === 'beginning') {
-          runningBalance += contributionsPerPeriod;
-          yearlyContribution += contributionsPerPeriod;
-        }
-        
-        // Apply interest for this period
-        const interestForPeriod = runningBalance * ratePerPeriod;
-        runningBalance += interestForPeriod;
-        yearlyInterest += interestForPeriod;
+    const isLastMonth = month === totalMonths;
+    // Credit accrued simple interest at each compounding date (and any
+    // accrued interest at the end of the horizon).
+    if (n < 12 && (month % monthsPerPeriod === 0 || isLastMonth)) {
+      runningBalance += pendingInterest;
+      yearlyInterest += pendingInterest;
+      pendingInterest = 0;
+    }
 
-        // End of period contribution
-        if (contributionTiming === 'end') {
-          runningBalance += contributionsPerPeriod;
-          yearlyContribution += contributionsPerPeriod;
-        }
-      }
-
+    if (month % 12 === 0 || isLastMonth) {
       totalContributionsAccum += yearlyContribution;
       totalInterestAccum += yearlyInterest;
-
       yearlyBreakdown.push({
-        year,
+        year: month % 12 === 0 ? month / 12 : Math.round((month / 12) * 100) / 100,
         balance: runningBalance,
         contributions: yearlyContribution,
         interestEarned: yearlyInterest,
         totalContributions: totalContributionsAccum,
         totalInterest: totalInterestAccum,
       });
+      yearlyContribution = 0;
+      yearlyInterest = 0;
     }
-    finalBalance = runningBalance;
   }
 
-  const totalContributions = principal + (PMT * years);
+  const finalBalance = runningBalance;
+  const totalContributions = principal + monthlyContribution * totalMonths;
   const totalInterest = finalBalance - totalContributions;
   const effectiveAnnualRate = calculateEffectiveAnnualRate(annualRate, compoundingFrequency);
   const yearsToDouble = calculateYearsToDouble(annualRate);

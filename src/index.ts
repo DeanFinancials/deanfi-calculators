@@ -35,7 +35,8 @@ export {
   calculateRMD,
   calculateMultipleAccountRMDs,
   estimateRMDTaxImpact,
-  analyzeQCDOpportunity
+  analyzeQCDOpportunity,
+  isQCDEligibleAccount
 } from './retirement/rmdCalculator.js';
 
 // Roth IRA Conversion Calculator
@@ -51,7 +52,11 @@ export {
   type RothConversionResult,
   FEDERAL_TAX_BRACKETS_2024 as ROTH_FEDERAL_TAX_BRACKETS_2024,
   FEDERAL_TAX_BRACKETS_2025 as ROTH_FEDERAL_TAX_BRACKETS_2025,
+  FEDERAL_TAX_BRACKETS_2026 as ROTH_FEDERAL_TAX_BRACKETS_2026,
   STANDARD_DEDUCTIONS_2024 as ROTH_STANDARD_DEDUCTIONS_2024,
+  STANDARD_DEDUCTIONS_2026 as ROTH_STANDARD_DEDUCTIONS_2026,
+  IRMAA_THRESHOLDS_2026,
+  DEFAULT_ROTH_TAX_YEAR,
   getTaxBracket as getRothTaxBracket,
   calculateFederalTax as calculateRothFederalTax,
   getMarginalRate,
@@ -143,7 +148,10 @@ export {
   quickNetWorth,
   calculateTargetNetWorth,
   getMedianNetWorthByAge,
-  yearsToReachNetWorth
+  yearsToReachNetWorth,
+  REAL_ESTATE_APPRECIATION_RATE,
+  VEHICLE_DEPRECIATION_RATE,
+  ANNUAL_DEBT_PAYDOWN_RATE
 } from './investment/netWorth.js';
 
 // CD (Certificate of Deposit) Calculator
@@ -170,7 +178,8 @@ export {
   calculateEarlyWithdrawal,
   compareCDScenarios,
   quickCDCalculation,
-  getTypicalPenalty
+  getTypicalPenalty,
+  calculateInterestForTerm
 } from './investment/cdCalculator.js';
 
 // Dividend Income Calculator
@@ -196,7 +205,9 @@ export {
   quickDividendYield,
   calculateRequiredInvestment,
   compareDividendScenarios,
-  estimateYearsToGoal
+  estimateYearsToGoal,
+  QUALIFIED_DIVIDEND_BRACKETS_2026,
+  NIIT_THRESHOLDS
 } from './investment/dividendCalculator.js';
 
 // Budget Calculators
@@ -389,6 +400,9 @@ export {
   calculateMonthlyMortgagePayment,
   calculateMaxLoanFromPayment,
   calculateHomeAffordability,
+  analyzeTargetHomePrice,
+  STRETCH_BACK_END_DTI_CAP,
+  type TargetPriceAnalysis,
   quickAffordabilityEstimate,
   calculateDebtImpact
 } from './budget/homeAffordability.js';
@@ -406,13 +420,17 @@ export {
   type DeductionBreakdown,
   type PaycheckComparison,
   type PaycheckResult,
+  type TaxYear,
   PAY_PERIODS_PER_YEAR,
   FEDERAL_TAX_BRACKETS_2024,
   FEDERAL_TAX_BRACKETS_2025,
+  FEDERAL_TAX_BRACKETS_2026,
   STANDARD_DEDUCTIONS_2024,
   STANDARD_DEDUCTIONS_2025,
+  STANDARD_DEDUCTIONS_2026,
   FICA_2024,
   FICA_2025,
+  FICA_2026,
   STATE_TAX_INFO,
   NO_INCOME_TAX_STATES,
   STATE_NAMES,
@@ -424,6 +442,31 @@ export {
   compareStates,
   getTaxBracketInfo
 } from './budget/paycheckCalculator.js';
+
+// 2026 state income tax tables (used by the Paycheck Calculator)
+export {
+  type StateTaxBracket,
+  type ByFilingStatus,
+  type StateTaxContext,
+  type StatePreTaxTreatment,
+  type StateIncomeTaxRule,
+  type StateIncomeTaxResult,
+  type AnnualPreTaxAmounts,
+  STATE_INCOME_TAX_RULES_2026,
+  applyStateBrackets,
+  calculateStateIncomeTax2026
+} from './budget/stateTax2026.js';
+
+// 2026 state employee payroll contributions (SDI/TDI, paid leave, WA Cares, ...)
+export {
+  type StatePayrollProgram,
+  type StatePayrollContributionItem,
+  type StatePayrollContributionResult,
+  type PayrollWageBases,
+  STATE_PAYROLL_PROGRAMS_2026,
+  calculatePayrollProgram,
+  calculateStatePayrollContributions2026
+} from './budget/statePayroll2026.js';
 
 // Financial Goals Monte Carlo Simulation Calculator
 export {
@@ -451,6 +494,7 @@ export {
   type FinancialGoalsResult,
   // Constants
   HISTORICAL_DATA,
+  getHistoricalReturnStats,
   DEFAULT_ASSET_ASSUMPTIONS,
   SCENARIO_COLORS as FINANCIAL_GOALS_SCENARIO_COLORS,
   // Utility Functions
@@ -483,6 +527,10 @@ export {
   compareFinancialScenarios,
   calculateYearsToFI as calculateYearsToFIGoals
 } from './fire/financialGoals.js';
+export {
+  HISTORICAL_FIRST_YEAR,
+  HISTORICAL_LAST_YEAR
+} from './fire/historicalReturns.js';
 
 // Coast FIRE Calculator
 export {

@@ -304,6 +304,15 @@ export const LIABILITY_CATEGORY_NAMES: Record<LiabilityCategory, string> = {
   'other-liabilities': 'Other Debt',
 };
 
+/** Annual appreciation assumed for real estate in projections (decimal) */
+export const REAL_ESTATE_APPRECIATION_RATE = 0.03;
+
+/** Annual depreciation assumed for vehicles in projections (decimal) */
+export const VEHICLE_DEPRECIATION_RATE = 0.15;
+
+/** Share of total debt assumed paid down each year in projections (decimal) */
+export const ANNUAL_DEBT_PAYDOWN_RATE = 0.05;
+
 /**
  * Median net worth by age bracket (based on Federal Reserve SCF 2022 data)
  * These are approximations and should be updated periodically
@@ -823,14 +832,22 @@ export function calculateNetWorth(inputs: NetWorthInputs): NetWorthResult {
   }
 
   // Generate 10-year projections
+  // Only financial assets (cash, investments, retirement, other) earn the
+  // expected investment return and receive new savings. Homes and vehicles
+  // follow their own typical paths instead of compounding at a stock-market
+  // rate: real estate +3%/yr (roughly long-run U.S. home price growth) and
+  // vehicles -15%/yr (typical depreciation).
   const projections: YearlyProjection[] = [];
   const annualReturnRate = expectedReturnRate / 100;
   const annualSavings = monthlySavingsRate * 12;
   
-  let projectedAssets = totalAssets;
+  let projectedFinancial = assetSummary.cash + assetSummary.investments + assetSummary.retirement + assetSummary.otherAssets;
+  let projectedRealEstate = assetSummary.realEstate;
+  let projectedVehicles = assetSummary.vehicles;
   let projectedLiabilities = totalLiabilities;
 
   for (let year = 0; year <= 10; year++) {
+    const projectedAssets = projectedFinancial + projectedRealEstate + projectedVehicles;
     projections.push({
       year,
       projectedAssets,
@@ -840,12 +857,12 @@ export function calculateNetWorth(inputs: NetWorthInputs): NetWorthResult {
     });
 
     // Project next year
-    // Assets grow by return rate and savings
-    projectedAssets = projectedAssets * (1 + annualReturnRate) + annualSavings;
+    projectedFinancial = projectedFinancial * (1 + annualReturnRate) + annualSavings;
+    projectedRealEstate *= 1 + REAL_ESTATE_APPRECIATION_RATE;
+    projectedVehicles *= 1 - VEHICLE_DEPRECIATION_RATE;
     
     // Liabilities decrease by estimated payments (simplified)
-    // Assume liabilities reduce by ~5% per year through payments
-    projectedLiabilities = Math.max(0, projectedLiabilities * 0.95);
+    projectedLiabilities = Math.max(0, projectedLiabilities * (1 - ANNUAL_DEBT_PAYDOWN_RATE));
   }
 
   return {

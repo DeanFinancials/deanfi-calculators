@@ -847,6 +847,9 @@ export function calculateBudget(inputs: BudgetInputs): BudgetResult {
   
   // Ensure percentages add to 100 (or normalize)
   const totalPercent = appliedRule.needsPercent + appliedRule.wantsPercent + appliedRule.savingsPercent;
+  if (!(totalPercent > 0)) {
+    throw new Error('Budget percentages must add up to more than zero');
+  }
   if (totalPercent !== 100) {
     const factor = 100 / totalPercent;
     appliedRule.needsPercent *= factor;
@@ -904,10 +907,18 @@ export function calculateBudget(inputs: BudgetInputs): BudgetResult {
   
   // Calculate health metrics
   const monthlyExpenses = needs.total + wants.total;
+  // Without tracked expenses there is no actual spending to score, so the
+  // health metrics score the planned allocation; scoring $0 spent per
+  // category would report a 0% savings rate for any plan.
+  const plannedBreakdown = (breakdown: CategoryBreakdown): CategoryBreakdown => ({
+    ...breakdown,
+    total: breakdown.target,
+    percentOfIncome: breakdown.targetPercent,
+  });
   const healthMetrics = calculateHealthMetrics(
-    needs,
-    wants,
-    savings,
+    hasExpenses ? needs : plannedBreakdown(needs),
+    hasExpenses ? wants : plannedBreakdown(wants),
+    hasExpenses ? savings : plannedBreakdown(savings),
     monthlyIncome,
     currentEmergencyFund,
     monthlyExpenses > 0 ? monthlyExpenses : monthlyIncome * 0.8

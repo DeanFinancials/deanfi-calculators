@@ -10,6 +10,7 @@ This document tracks all changes, implementations, and design decisions for the 
 
 ## Table of Contents
 
+- [Version 2.0.0 - Accuracy Audit and 2026 Tax Year](#version-200---2026-11-29)
 - [Version 1.16.0 - Coast FIRE Calculator](#version-1160---2025-12-04)
 - [Version 1.15.0 - Financial Goals Monte Carlo Calculator](#version-1150---2025-06-28)
 - [Version 1.14.0 - Safe Withdrawal Rate Calculator](#version-1140---2025-12-03)
@@ -31,6 +32,95 @@ This document tracks all changes, implementations, and design decisions for the 
 - [Version 1.0.1 - ESM Import Path Fix](#version-101---2025-11-21)
 - [Version 1.0.0 - Initial Publication](#version-100---2025-11-21)
 - [Pre-Publication Development](#pre-publication-development)
+
+---
+
+## Version 2.0.0 - 2026-11-29
+
+**Type:** Accuracy fixes, 2026 tax-year data, behaviour changes (MAJOR)\
+**npm:** @deanfinancials/calculators@2.0.0
+
+### Overview
+
+This release comes from a full accuracy audit of every calculator. Each formula was hand-checked against closed-form results and official sources, and each fix was reviewed independently. Many functions now return different numbers for the same inputs. Those changes are deliberate corrections, so the release is a major version.
+
+### Behaviour changes for existing callers
+
+- **Default tax year is now 2026** in `calculatePaycheck`, `calculateFederalTax`, `calculateSocialSecurityTax`, `calculateMedicareTax`, `getTaxBracketInfo` and the Roth conversion helpers.
+- **State income tax uses real 2026 brackets**, standard deductions, exemptions and credits for all 50 states plus DC (`stateTax2026.ts`). Previously it applied the top or flat rate to all income. The figures in `STATE_TAX_INFO` are built from the new table.
+- **`PaycheckResult.totalTaxes` includes mandatory state employee payroll contributions** (`statePayroll2026.ts`): CA SDI, NJ, NY, WA, MA, OR, RI, CT, CO, DE, MN, ME, HI, AK and PA programs.
+- **`additionalMedicareTax` follows the employer withholding rule** (0.9% over $200k). Liability by filing status is reported separately in `additionalMedicareLiability`.
+- **Traditional 401(k)/403(b) deferrals no longer reduce Social Security and Medicare wages** (IRC 3121(v)).
+- **New errors for invalid input:**
+  - Unsupported state code, filing status or pay frequency in `calculatePaycheck`.
+  - Non-finite inputs in `calculateCompoundInterest`.
+  - Empty rates in `buildCDLadder`.
+  - All-zero custom budget splits.
+- **Historical data:** `HISTORICAL_RETURNS` and `HISTORICAL_DATA` now hold Damodaran (NYU Stern) annual returns for 1928–2025. They are nominal values, shared through `historicalReturns.ts`, and the arrays are frozen. Index positions have shifted.
+- **SWR historical backtests** grow withdrawals by the actual CPI for each year (`historicalInflation`, default `true`).
+- **Monte Carlo** uses common random numbers. Results are deterministic for a given input structure (`seed` is optional).
+- **Coast FIRE:** `calculateWhenCanICoast` and related functions return `Infinity` when Coast FIRE can't be reached.
+- **Social Security:** `calculateBreakEven` solves the crossover exactly and returns month-precision ages, or `null`.
+- **`FIREInputs.incomeGrowthRate` is deprecated** and ignored.
+- **Default changes:**
+  - Financial Goals nominal returns: 10% stocks / 5% bonds / 3.3% cash.
+  - Savings-rate projection growth: 0.
+  - Roth conversion pays the tax from outside funds by default.
+- **FHA annual MIP** follows HUD Mortgagee Letter 2023-05. **VA funding fees** use the current schedule.
+
+### Correctness fixes (selected)
+
+- **Debt:**
+  - Credit card interest was counted twice each month.
+  - Snowball and avalanche payoffs now roll freed-up payments into the next debt in the same month.
+  - Mortgage `totalCost` now includes extra payments.
+  - PMI cancels automatically at 78% of the original value on schedule, or at the loan midpoint (12 USC 4902).
+- **Budget:**
+  - Home affordability no longer returns NaN or negative values at $0 down. A new `analyzeTargetHomePrice` checks both DTI limits and the minimum down payment.
+  - Emergency fund and savings goal timelines are now consistent.
+  - The 50/30/20 health score now reflects the plan.
+- **FIRE:**
+  - Projections are consistently in real dollars.
+  - Fixes to the lognormal and t-distribution models.
+  - The pre-tax gross-up now uses ÷(1−t).
+  - Coast milestones follow the rising coast line.
+  - Savings-rate years-to-FI uses actual expenses.
+- **Investment:**
+  - Compound interest simulates monthly deposits.
+  - CD partial periods now accrue interest.
+  - Qualified dividends are stacked on ordinary income, using the 2026 brackets plus NIIT. The IRR is money-weighted.
+  - The net worth projection uses growth rates by asset type.
+- **Retirement:**
+  - The IRS Table II (Joint Life) now uses real values.
+  - RMDs grow the balance until RMDs begin.
+  - The 401(k) Roth comparison uses equal take-home cost, with the match capped at the IRS deferral and compensation limits.
+  - Social Security uses the exact FRA.
+  - Roth conversion uses 2026 brackets and IRMAA, with a fair break-even model.
+
+### New exports (selected)
+
+- State tax and payroll:
+  - `calculateStateIncomeTax2026`, `STATE_INCOME_TAX_RULES_2026`
+  - `calculateStatePayrollContributions2026`, `STATE_PAYROLL_PROGRAMS_2026`
+- Federal: `FEDERAL_TAX_BRACKETS_2026`, `STANDARD_DEDUCTIONS_2026`, `FICA_2026`, `TaxYear`
+- Retirement:
+  - `analyzeRetirementGoal`, `inflateToFutureDollars`, `deflateToTodaysDollars`
+  - `getDeferralLimit`, `DEFERRAL_LIMITS_2026`, `COMPENSATION_LIMIT_2026`, `getMaxAnnualEmployerMatch`
+  - `isQCDEligibleAccount`
+- Housing: `analyzeTargetHomePrice`, `STRETCH_BACK_END_DTI_CAP`
+- Investment:
+  - `calculateInterestForTerm`, `CDResult.realAnnualRate`
+  - `ROTH_FEDERAL_TAX_BRACKETS_2026`, `IRMAA_THRESHOLDS_2026`
+  - `QUALIFIED_DIVIDEND_BRACKETS_2026`, `NIIT_THRESHOLDS`
+- FIRE: `getHistoricalReturnStats`, `HISTORICAL_FIRST_YEAR`, `HISTORICAL_LAST_YEAR`
+
+### Packaging
+
+- `"sideEffects": false`, so bundlers can tree-shake the large data tables away from calculators that don't use them.
+
+### Data sources
+
+Every state rule and payroll program carries `sources` and `dataYear` fields. Figures that hadn't been officially published for 2026 by this release are computed from their indexing statute or taken from draft forms, and labelled as such in `notes`.
 
 ---
 

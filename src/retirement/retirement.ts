@@ -127,3 +127,94 @@ export function calculateFundingPercentage(projectedAmount: number, retirementGo
   if (retirementGoal <= 0) return 0;
   return Math.min((projectedAmount / retirementGoal) * 100, 100);
 }
+
+/**
+ * Convert an amount in today's dollars to dollars `years` from now
+ *
+ * @param amountToday - Amount in today's dollars
+ * @param inflationRate - Annual inflation percentage (e.g., 3 for 3%)
+ * @param years - Number of years ahead
+ */
+export function inflateToFutureDollars(amountToday: number, inflationRate: number, years: number): number {
+  return amountToday * Math.pow(1 + inflationRate / 100, years);
+}
+
+/**
+ * Convert an amount in dollars `years` from now to today's dollars
+ *
+ * @param futureAmount - Nominal amount in the future
+ * @param inflationRate - Annual inflation percentage (e.g., 3 for 3%)
+ * @param years - Number of years ahead
+ */
+export function deflateToTodaysDollars(futureAmount: number, inflationRate: number, years: number): number {
+  return futureAmount / Math.pow(1 + inflationRate / 100, years);
+}
+
+export interface RetirementGoalAnalysis {
+  /** Goal grown with inflation to the retirement year (nominal dollars) */
+  goalAtRetirement: number;
+  /** Projected final balance in today's dollars */
+  realFinalBalance: number;
+  /** Final balance as a percentage of the inflated goal (capped at 100%) */
+  fundingPercentage: number;
+  /** Real final balance minus the goal, in today's dollars (negative = shortfall) */
+  surplusToday: number;
+  /** Annual income at the safe withdrawal rate, in today's dollars */
+  safeAnnualIncomeToday: number;
+  /** Monthly income at the safe withdrawal rate, in today's dollars */
+  safeMonthlyIncomeToday: number;
+  /** Inflated (nominal) goal for each projection year; index = snapshot year */
+  goalByYear: number[];
+  /** Balance as a percentage of that year's inflated goal (uncapped); index = snapshot year */
+  percentOfGoalByYear: number[];
+  /** Whether each year's balance meets that year's inflated goal; index = snapshot year */
+  goalMetByYear: boolean[];
+  /** First projection year whose balance meets that year's inflated goal, or null */
+  goalReachedYear: number | null;
+}
+
+/**
+ * Compare a projection with a retirement goal entered in today's dollars
+ *
+ * Projected balances are nominal (contributions are fixed dollar amounts), so the
+ * goal is grown with inflation to each year before comparing, and the final
+ * balance is deflated to today's dollars for the real value and income figures.
+ *
+ * @param projection - Result of calculateRetirementProjection
+ * @param retirementGoal - Savings goal in today's dollars
+ * @param inflationRate - Annual inflation percentage (e.g., 3 for 3%)
+ * @param safeWithdrawalRate - Withdrawal rate percentage for income (default 4)
+ */
+export function analyzeRetirementGoal(
+  projection: RetirementProjection,
+  retirementGoal: number,
+  inflationRate: number,
+  safeWithdrawalRate: number = 4
+): RetirementGoalAnalysis {
+  const snapshots = projection.yearlySnapshots;
+  const yearsToRetirement = snapshots.length > 0 ? snapshots[snapshots.length - 1].year : 0;
+
+  const goalByYear = snapshots.map(s => inflateToFutureDollars(retirementGoal, inflationRate, s.year));
+  const percentOfGoalByYear = snapshots.map((s, i) =>
+    goalByYear[i] > 0 ? (s.balance / goalByYear[i]) * 100 : 0
+  );
+  const goalMetByYear = snapshots.map((s, i) => s.balance >= goalByYear[i]);
+  const reachedIndex = goalMetByYear.indexOf(true);
+
+  const goalAtRetirement = inflateToFutureDollars(retirementGoal, inflationRate, yearsToRetirement);
+  const realFinalBalance = deflateToTodaysDollars(projection.finalBalance, inflationRate, yearsToRetirement);
+  const safeAnnualIncomeToday = realFinalBalance * (safeWithdrawalRate / 100);
+
+  return {
+    goalAtRetirement,
+    realFinalBalance,
+    fundingPercentage: calculateFundingPercentage(projection.finalBalance, goalAtRetirement),
+    surplusToday: realFinalBalance - retirementGoal,
+    safeAnnualIncomeToday,
+    safeMonthlyIncomeToday: safeAnnualIncomeToday / 12,
+    goalByYear,
+    percentOfGoalByYear,
+    goalMetByYear,
+    goalReachedYear: reachedIndex >= 0 ? snapshots[reachedIndex].year : null,
+  };
+}

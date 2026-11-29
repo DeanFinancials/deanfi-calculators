@@ -9,6 +9,8 @@
  * @see https://www.npmjs.com/package/@deanfinancials/calculators
  */
 
+import { calculateWhenCanICoast } from './coastFIRECalculator.js';
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -43,7 +45,10 @@ export interface FIREInputs {
   lifeExpectancy?: number;
   /** Current annual gross income */
   annualIncome: number;
-  /** Expected annual income growth rate (default: 2%) */
+  /**
+   * @deprecated Ignored. Savings, expenses and projections are held flat in
+   * today's dollars so the projection matches years-to-FIRE.
+   */
   incomeGrowthRate?: number;
   /** Current total invested assets */
   currentSavings: number;
@@ -379,9 +384,10 @@ export function calculateYearsToFire(
   inflationRate: number = 0.03
 ): number {
   if (currentSavings >= fireNumber) return 0;
-  if (annualSavings <= 0) return Infinity;
   
   const realReturn = (1 + expectedReturn) / (1 + inflationRate) - 1;
+  // With no new savings, the portfolio can still grow to the target on returns alone
+  if (annualSavings <= 0 && (currentSavings <= 0 || realReturn <= 0)) return Infinity;
   let balance = currentSavings;
   let years = 0;
   const maxYears = 100;
@@ -480,7 +486,8 @@ export function runStressTest(
   annualWithdrawal: number,
   inflationRate: number,
   returns: number[],
-  years: number = 30
+  years: number = 30,
+  fallbackReturnPct: number = 7
 ): {
   survived: boolean;
   yearsLasted: number | null;
@@ -497,14 +504,17 @@ export function runStressTest(
   let recoveryYears: number | null = null;
   
   for (let year = 0; year < years; year++) {
-    // Get return for this year (cycle through if needed)
-    const returnRate = (returns[year % returns.length] ?? 7) / 100;
+    // Get return for this year. Once the crisis sequence ends, fall back to
+    // the expected return (percent) instead of replaying the crash.
+    const returnRate = (returns[year] ?? fallbackReturnPct) / 100;
     
     // Apply return
     portfolio = portfolio * (1 + returnRate);
     
-    // Withdraw expenses (inflation adjusted)
-    withdrawal = withdrawal * (1 + inflationRate);
+    // Withdraw expenses: year 1 withdraws the initial amount, later years are inflation adjusted
+    if (year > 0) {
+      withdrawal = withdrawal * (1 + inflationRate);
+    }
     portfolio -= withdrawal;
     
     // Track lowest point
@@ -544,6 +554,17 @@ export function runStressTest(
 }
 
 /**
+ * Resolve annual savings from inputs (monthlySavings, then savingsRate,
+ * then income minus expenses, floored at zero)
+ */
+function resolveAnnualSavings(inputs: FIREInputs): number {
+  const { monthlySavings, savingsRate, annualIncome, annualExpenses } = inputs;
+  if (monthlySavings !== undefined) return monthlySavings * 12;
+  if (savingsRate !== undefined) return annualIncome * savingsRate;
+  return Math.max(0, annualIncome - annualExpenses);
+}
+
+/**
  * Generate year-by-year projections
  */
 export function generateProjections(
@@ -557,33 +578,27 @@ export function generateProjections(
   const {
     currentAge,
     annualIncome,
-    incomeGrowthRate = 0.02,
     currentSavings,
     annualExpenses,
     inflationRate = 0.03,
     expectedReturn = 0.07,
-    safeWithdrawalRate = 0.04,
-    monthlySavings,
-    savingsRate,
     socialSecurityBenefit = 0,
     socialSecurityStartAge = 67,
     pensionBenefit = 0,
-    pensionStartAge = 65
+    pensionStartAge = 65,
+    fireType = 'regular'
   } = inputs;
-  
-  // Calculate annual savings
-  let annualSavings: number;
-  if (monthlySavings !== undefined) {
-    annualSavings = monthlySavings * 12;
-  } else if (savingsRate !== undefined) {
-    annualSavings = annualIncome * savingsRate;
-  } else {
-    annualSavings = annualIncome - annualExpenses;
-  }
+
+  // All projection values are in today's dollars (real terms), matching the
+  // FIRE number and calculateYearsToFire: real return, flat real savings and
+  // expenses. Social Security and pension are treated as inflation-indexed.
+  const annualSavings = resolveAnnualSavings(inputs);
+  const realReturn = (1 + expectedReturn) / (1 + inflationRate) - 1;
   
   let balance = currentSavings;
-  let income = annualIncome;
-  let expenses = annualExpenses;
+  const income = annualIncome;
+  // Retirement spending for the chosen FIRE type (lean 70%, fat 150%)
+  const expenses = annualExpenses * EXPENSE_MULTIPLIERS[fireType];
   let fireAchieved = balance >= fireNumber;
   
   for (let year = 1; year <= yearsToProject; year++) {
@@ -604,8 +619,7 @@ export function generateProjections(
     
     if (!fireAchieved) {
       // Still accumulating
-      income = income * (1 + incomeGrowthRate);
-      contributions = annualSavings * Math.pow(1 + incomeGrowthRate, year - 1);
+      contributions = annualSavings;
     } else {
       // In retirement - withdraw
       const totalRetirementIncome = ssIncome + pensionIncome;
@@ -613,14 +627,11 @@ export function generateProjections(
       withdrawals = neededFromPortfolio;
     }
     
-    // Investment returns
-    const returns = balance * expectedReturn;
+    // Investment returns (real)
+    const returns = balance * realReturn;
     
     // Update balance
     balance = balance + returns + contributions - withdrawals;
-    
-    // Inflate expenses
-    expenses = expenses * (1 + inflationRate);
     
     // Check if FIRE achieved
     if (!fireAchieved && balance >= fireNumber) {
@@ -664,7 +675,9 @@ export function generateMilestones(
   fireNumber: number,
   currentSavings: number,
   projections: YearlyFIREProjection[],
-  currentAge: number
+  currentAge: number,
+  expectedReturn: number = 0.07,
+  inflationRate: number = 0.03
 ): FIREMilestone[] {
   const milestones: FIREMilestone[] = [];
   const percentages = [25, 50, 75, 100];
@@ -700,23 +713,29 @@ export function generateMilestones(
     }
   }
   
-  // Add Coast FIRE milestone
-  const coastTarget = calculateCoastFIRETarget(
+  // Add Coast FIRE milestone: first projected year (before 65) whose balance
+  // meets that age's coast number. The coast number rises each year, matching
+  // calculateWhenCanICoast. Skipped if already coasting today.
+  const todaysCoastTarget = calculateCoastFIRETarget(
     fireNumber,
     Math.max(1, 65 - currentAge),
-    0.07,
-    0.03
+    expectedReturn,
+    inflationRate
   );
-  
-  const coastProjection = projections.find(p => p.endBalance >= coastTarget);
-  if (coastProjection && coastProjection.year < projections.length) {
-    milestones.push({
-      name: 'Coast FIRE',
-      amount: coastTarget,
-      yearAchieved: coastProjection.year,
-      ageAchieved: coastProjection.age,
-      description: 'You can stop saving and still reach FIRE by 65.'
-    });
+  if (currentSavings < todaysCoastTarget) {
+    const coastProjection = projections.find(p =>
+      p.age < 65 &&
+      p.endBalance >= calculateCoastFIRETarget(fireNumber, 65 - p.age, expectedReturn, inflationRate)
+    );
+    if (coastProjection) {
+      milestones.push({
+        name: 'Coast FIRE',
+        amount: calculateCoastFIRETarget(fireNumber, 65 - coastProjection.age, expectedReturn, inflationRate),
+        yearAchieved: coastProjection.year,
+        ageAchieved: coastProjection.age,
+        description: 'You can stop saving and still reach FIRE by 65.'
+      });
+    }
   }
   
   return milestones.sort((a, b) => a.amount - b.amount);
@@ -737,24 +756,22 @@ export function generateSensitivityAnalysis(
     expectedReturn = 0.07,
     inflationRate = 0.03,
     safeWithdrawalRate = 0.04,
-    monthlySavings,
-    savingsRate,
+    fireType = 'regular',
     annualIncome
   } = inputs;
   
-  const annualSavings = monthlySavings 
-    ? monthlySavings * 12 
-    : (savingsRate ?? 0.2) * annualIncome;
+  // Must match the savings and FIRE type used for baseYearsToFire
+  const annualSavings = resolveAnnualSavings(inputs);
   
   // Savings rate sensitivity
   const savingsRateScenarios = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
   analyses.push({
     factor: 'Savings Rate',
-    baseValue: annualSavings / annualIncome,
+    baseValue: annualIncome > 0 ? annualSavings / annualIncome : 0,
     baseYears: baseYearsToFire,
     scenarios: savingsRateScenarios.map(rate => {
       const newSavings = annualIncome * rate;
-      const fireNum = calculateFIRENumber(annualExpenses, safeWithdrawalRate);
+      const fireNum = calculateFIRENumber(annualExpenses, safeWithdrawalRate, fireType);
       const years = calculateYearsToFire(currentSavings, newSavings, fireNum, expectedReturn, inflationRate);
       return {
         value: rate,
@@ -771,7 +788,7 @@ export function generateSensitivityAnalysis(
     baseValue: expectedReturn,
     baseYears: baseYearsToFire,
     scenarios: returnRateScenarios.map(rate => {
-      const fireNum = calculateFIRENumber(annualExpenses, safeWithdrawalRate);
+      const fireNum = calculateFIRENumber(annualExpenses, safeWithdrawalRate, fireType);
       const years = calculateYearsToFire(currentSavings, annualSavings, fireNum, rate, inflationRate);
       return {
         value: rate,
@@ -788,7 +805,7 @@ export function generateSensitivityAnalysis(
     baseValue: safeWithdrawalRate,
     baseYears: baseYearsToFire,
     scenarios: withdrawalRateScenarios.map(rate => {
-      const fireNum = calculateFIRENumber(annualExpenses, rate);
+      const fireNum = calculateFIRENumber(annualExpenses, rate, fireType);
       const years = calculateYearsToFire(currentSavings, annualSavings, fireNum, expectedReturn, inflationRate);
       return {
         value: rate,
@@ -921,14 +938,11 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
     targetRetirementAge,
     lifeExpectancy = 95,
     annualIncome,
-    incomeGrowthRate = 0.02,
     currentSavings,
     annualExpenses,
     inflationRate = 0.03,
     expectedReturn = 0.07,
     safeWithdrawalRate = 0.04,
-    monthlySavings,
-    savingsRate,
     fireType = 'regular',
     socialSecurityBenefit = 0,
     socialSecurityStartAge = 67,
@@ -940,14 +954,7 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
   } = inputs;
   
   // Calculate annual savings
-  let annualSavings: number;
-  if (monthlySavings !== undefined) {
-    annualSavings = monthlySavings * 12;
-  } else if (savingsRate !== undefined) {
-    annualSavings = annualIncome * savingsRate;
-  } else {
-    annualSavings = Math.max(0, annualIncome - annualExpenses);
-  }
+  const annualSavings = resolveAnnualSavings(inputs);
   
   const effectiveSavingsRate = calculateSavingsRate(annualIncome, annualSavings);
   
@@ -986,20 +993,34 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
   // Withdrawal analysis
   const safeAnnualWithdrawal = fireNumber * safeWithdrawalRate;
   const safeMonthlyWithdrawal = safeAnnualWithdrawal / 12;
-  const retirementYears = lifeExpectancy - fireAge;
+  const retirementYears = Math.max(0, lifeExpectancy - fireAge);
   const portfolioLifespan = retirementYears;
-  const successProbability = estimateSuccessProbability(safeWithdrawalRate, retirementYears);
+  // No retirement date means no withdrawal plan to score
+  const successProbability = Number.isFinite(yearsToFire) && retirementYears > 0
+    ? estimateSuccessProbability(safeWithdrawalRate, retirementYears)
+    : 0;
   
   // Coast FIRE analysis
   const traditionalRetirementAge = 65;
   const yearsToTraditional = Math.max(1, traditionalRetirementAge - currentAge);
   const coastTarget = calculateCoastFIRETarget(fireNumber, yearsToTraditional, expectedReturn, inflationRate);
   const coastAchieved = currentSavings >= coastTarget;
-  
+
+  // The coast number rises every year you wait, so search against the moving
+  // coast line (same method as the Coast FIRE calculator), not today's target
   let coastAge = currentAge;
   let yearsToCoast = 0;
   if (!coastAchieved) {
-    yearsToCoast = calculateYearsToFire(currentSavings, annualSavings, coastTarget, expectedReturn, inflationRate);
+    yearsToCoast = calculateWhenCanICoast({
+      currentAge,
+      targetRetirementAge: traditionalRetirementAge,
+      currentSavings,
+      annualExpenses: fireNumber * safeWithdrawalRate,
+      monthlySavings: annualSavings / 12,
+      expectedReturn,
+      inflationRate,
+      safeWithdrawalRate
+    }).yearsToCoast;
     coastAge = currentAge + yearsToCoast;
   }
   
@@ -1013,8 +1034,9 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
   };
   
   // Barista FIRE analysis
+  const fireTypeExpenses = annualExpenses * EXPENSE_MULTIPLIERS[fireType];
   const baristaRequirements = calculateBaristaFIRERequirements(
-    annualExpenses,
+    fireTypeExpenses,
     currentSavings,
     expectedReturn,
     safeWithdrawalRate
@@ -1030,7 +1052,8 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
   
   const baristaFire: BaristaFIREAnalysis = {
     achievable: yearsToBarista < yearsToFire,
-    requiredPartTimeIncome: baristaRequirements.incomeGap,
+    // Once the Barista portfolio is reached, part-time work covers what it can't
+    requiredPartTimeIncome: Math.max(0, fireTypeExpenses - baristaRequirements.portfolioNeeded * safeWithdrawalRate),
     portfolioNeeded: baristaRequirements.portfolioNeeded,
     baristaAge: currentAge + yearsToBarista,
     yearsToBarista,
@@ -1042,7 +1065,7 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
   const projections = generateProjections(inputs, fireNumber, projectionYears);
   
   // Generate milestones
-  const milestones = generateMilestones(fireNumber, currentSavings, projections, currentAge);
+  const milestones = generateMilestones(fireNumber, currentSavings, projections, currentAge, expectedReturn, inflationRate);
   
   // Run stress tests
   const stressTests: StressTestScenario[] = [];
@@ -1055,7 +1078,8 @@ export function calculateFIRE(inputs: FIREInputs): FIREResult {
         safeAnnualWithdrawal,
         inflationRate,
         [...crisis.returns], // Convert readonly array to mutable
-        30
+        30,
+        expectedReturn * 100
       );
       
       stressTests.push({

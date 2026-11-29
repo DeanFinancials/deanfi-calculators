@@ -19,6 +19,8 @@ export interface PayoffResult {
   totalInterestPaid: number;
   payoffDate: Date;
   monthlySnapshots: MonthlySnapshot[];
+  /** False when the debts are not paid off within the 600-month (50-year) cap */
+  paidOff: boolean;
 }
 
 export interface MonthlySnapshot {
@@ -34,6 +36,11 @@ export interface DebtSnapshot {
   balance: number;
 }
 
+/** Round to cents, but never round a remaining positive balance down to 0 */
+function roundRemaining(balance: number): number {
+  return balance > 0 ? Math.max(0.01, Math.round(balance * 100) / 100) : 0;
+}
+
 /**
  * Calculate debt payoff using avalanche or snowball method
  * 
@@ -43,7 +50,8 @@ export interface DebtSnapshot {
  * Process each month:
  * 1. Add interest to all balances
  * 2. Pay minimums on all debts
- * 3. Apply extra payment to target debt
+ * 3. Apply the rest of the monthly budget (extra payment plus any freed-up
+ *    minimums) to debts in priority order, rolling any leftover to the next debt
  * 
  * @param debts - Array of debts to pay off
  * @param extraPayment - Additional payment beyond minimums
@@ -95,11 +103,15 @@ export function calculateDebtPayoff(
       }
     });
     
-    // Step 3: Apply extra payment to target debt (first with balance > 0)
-    const targetDebt = workingDebts.find(d => d.balance > 0);
-    if (targetDebt && remainingPayment > 0) {
-      const extraPaymentAmount = Math.min(remainingPayment, targetDebt.balance);
-      targetDebt.balance -= extraPaymentAmount;
+    // Step 3: Apply remaining payment in priority order; money left over after
+    // a debt is paid off rolls to the next debt in the same month
+    for (const debt of workingDebts) {
+      if (remainingPayment <= 0) break;
+      if (debt.balance > 0) {
+        const extraPaymentAmount = Math.min(remainingPayment, debt.balance);
+        debt.balance -= extraPaymentAmount;
+        remainingPayment -= extraPaymentAmount;
+      }
     }
     
     // Record snapshot
@@ -108,14 +120,14 @@ export function calculateDebtPayoff(
       debts: workingDebts.map(d => ({
         id: d.id,
         name: d.name,
-        balance: Math.max(0, Math.round(d.balance))
+        balance: roundRemaining(d.balance)
       })),
-      totalBalance: Math.round(workingDebts.reduce((sum, d) => sum + Math.max(0, d.balance), 0)),
+      totalBalance: roundRemaining(workingDebts.reduce((sum, d) => sum + Math.max(0, d.balance), 0)),
       interestPaid: Math.round(totalInterestPaid)
     });
     
     // Safety check (max 50 years)
-    if (month > 600) break;
+    if (month >= 600) break;
   }
   
   const payoffDate = new Date();
@@ -126,7 +138,8 @@ export function calculateDebtPayoff(
     monthsToPayoff: month,
     totalInterestPaid: Math.round(totalInterestPaid),
     payoffDate,
-    monthlySnapshots
+    monthlySnapshots,
+    paidOff: !workingDebts.some(d => d.balance > 0)
   };
 }
 

@@ -3,11 +3,26 @@
  * 
  * Calculate take-home pay after federal, state, and FICA taxes.
  * Supports salary and hourly pay types, multiple pay frequencies,
- * pre-tax and post-tax deductions, and all 50 US states.
+ * pre-tax and post-tax deductions, and all 50 US states plus DC.
+ *
+ * State income tax uses each state's 2026 brackets, standard deduction and
+ * personal exemption (see ./stateTax2026.ts for the tables, sources and the
+ * simplifications: no local/city taxes, no credits beyond personal exemption
+ * credits, no itemized deductions).
  * 
  * @module budget/paycheckCalculator
  * @see https://www.irs.gov/individuals/tax-withholding-estimator
  */
+
+import {
+  STATE_INCOME_TAX_RULES_2026,
+  calculateStateIncomeTax2026,
+} from './stateTax2026.js';
+import { getDeferralLimit } from '../retirement/fourZeroOneKVsIRA.js';
+import {
+  calculateStatePayrollContributions2026,
+  type StatePayrollContributionItem,
+} from './statePayroll2026.js';
 
 // ============================================================================
 // Types
@@ -95,6 +110,11 @@ export interface PostTaxDeductions {
 }
 
 /**
+ * Supported federal tax years
+ */
+export type TaxYear = 2024 | 2025 | 2026;
+
+/**
  * Input for paycheck calculation
  */
 export interface PaycheckInputs {
@@ -120,7 +140,7 @@ export interface PaycheckInputs {
   preTaxDeductions?: PreTaxDeductions;
   /** Post-tax deductions */
   postTaxDeductions?: PostTaxDeductions;
-  /** Year-to-date gross income (for Social Security cap) */
+  /** Year-to-date gross income: applied against the Social Security wage base and every state payroll program's cap, whatever that program's wage basis */
   ytdGrossIncome?: number;
   /** Exempt from federal tax (rare) */
   federalExempt?: boolean;
@@ -128,6 +148,8 @@ export interface PaycheckInputs {
   stateExempt?: boolean;
   /** Exempt from FICA (rare, religious exemption) */
   ficaExempt?: boolean;
+  /** Federal tax year for brackets, standard deduction and FICA (default 2026) */
+  taxYear?: TaxYear;
 }
 
 /**
@@ -197,8 +219,18 @@ export interface PaycheckResult {
   socialSecurityTax: TaxBreakdown;
   /** Medicare tax */
   medicareTax: TaxBreakdown;
-  /** Additional Medicare tax (if applicable) */
+  /**
+   * Additional Medicare tax as employers withhold it: 0.9% of Medicare wages
+   * over $200,000 regardless of filing status. Your actual liability depends on
+   * filing status (see additionalMedicareLiability) and is settled on the return.
+   */
   additionalMedicareTax: TaxBreakdown;
+  /** Annual Additional Medicare tax liability for the filing status ($200k single/HoH, $250k MFJ, $125k MFS thresholds) */
+  additionalMedicareLiability?: number;
+  /** Mandatory state employee payroll contributions (SDI/TDI, paid leave, WA Cares, OR transit tax) */
+  statePayrollContributions?: TaxBreakdown;
+  /** Per-program detail for statePayrollContributions */
+  statePayrollContributionItems?: StatePayrollContributionItem[];
   /** Array of all tax breakdowns */
   taxBreakdown: TaxBreakdown[];
   
@@ -219,6 +251,16 @@ export interface PaycheckResult {
   hourlyEquivalent: number;
   /** Pay periods per year */
   payPeriodsPerYear: number;
+  /** Annual federal taxable income (gross − pre-tax deductions − standard deduction) */
+  taxableIncome: number;
+  /** Federal tax year used for the calculation */
+  taxYear: TaxYear;
+  /** Estimated annual state taxable income (wages − state-allowed pre-tax deductions − state standard deduction and exemptions) */
+  stateTaxableIncome?: number;
+  /** Oldest year among the state tax figures used (2026 unless some 2026 figures were not published) */
+  stateTaxDataYear?: number;
+  /** Input problems the calculation worked around, e.g. pre-tax deductions above gross pay */
+  warnings?: string[];
   
   // Percentages for visualization
   /** Percentage of gross going to taxes */
@@ -377,10 +419,11 @@ export const FEDERAL_TAX_BRACKETS_2025: Record<FilingStatus, { min: number; max:
  * 2025 Standard deductions by filing status
  */
 export const STANDARD_DEDUCTIONS_2025: Record<FilingStatus, number> = {
-  'single': 15000,
-  'married_jointly': 30000,
-  'married_separately': 15000,
-  'head_of_household': 22500,
+  // As amended by the One Big Beautiful Bill Act (Rev. Proc. 2025-32 § 3.01)
+  'single': 15750,
+  'married_jointly': 31500,
+  'married_separately': 15750,
+  'head_of_household': 23625,
 };
 
 /**
@@ -397,68 +440,118 @@ export const FICA_2025 = {
 };
 
 /**
- * State income tax rates (simplified - flat or top marginal rates)
- * States with no income tax: AK, FL, NV, NH (dividends only), SD, TN, TX, WA, WY
- * This is a simplified model; actual state taxes can be much more complex
+ * 2026 Federal Income Tax Brackets (Rev. Proc. 2025-32 § 4.01)
+ */
+export const FEDERAL_TAX_BRACKETS_2026: Record<FilingStatus, { min: number; max: number; rate: number }[]> = {
+  'single': [
+    { min: 0, max: 12400, rate: 0.10 },
+    { min: 12400, max: 50400, rate: 0.12 },
+    { min: 50400, max: 105700, rate: 0.22 },
+    { min: 105700, max: 201775, rate: 0.24 },
+    { min: 201775, max: 256225, rate: 0.32 },
+    { min: 256225, max: 640600, rate: 0.35 },
+    { min: 640600, max: Infinity, rate: 0.37 },
+  ],
+  'married_jointly': [
+    { min: 0, max: 24800, rate: 0.10 },
+    { min: 24800, max: 100800, rate: 0.12 },
+    { min: 100800, max: 211400, rate: 0.22 },
+    { min: 211400, max: 403550, rate: 0.24 },
+    { min: 403550, max: 512450, rate: 0.32 },
+    { min: 512450, max: 768700, rate: 0.35 },
+    { min: 768700, max: Infinity, rate: 0.37 },
+  ],
+  'married_separately': [
+    { min: 0, max: 12400, rate: 0.10 },
+    { min: 12400, max: 50400, rate: 0.12 },
+    { min: 50400, max: 105700, rate: 0.22 },
+    { min: 105700, max: 201775, rate: 0.24 },
+    { min: 201775, max: 256225, rate: 0.32 },
+    { min: 256225, max: 384350, rate: 0.35 },
+    { min: 384350, max: Infinity, rate: 0.37 },
+  ],
+  'head_of_household': [
+    { min: 0, max: 17700, rate: 0.10 },
+    { min: 17700, max: 67450, rate: 0.12 },
+    { min: 67450, max: 105700, rate: 0.22 },
+    { min: 105700, max: 201750, rate: 0.24 },
+    { min: 201750, max: 256200, rate: 0.32 },
+    { min: 256200, max: 640600, rate: 0.35 },
+    { min: 640600, max: Infinity, rate: 0.37 },
+  ],
+};
+
+/**
+ * 2026 Standard deductions by filing status (Rev. Proc. 2025-32 § 4.14)
+ */
+export const STANDARD_DEDUCTIONS_2026: Record<FilingStatus, number> = {
+  'single': 16100,
+  'married_jointly': 32200,
+  'married_separately': 16100,
+  'head_of_household': 24150,
+};
+
+/**
+ * 2026 FICA tax rates and limits (SSA 2026 wage base $184,500)
+ */
+export const FICA_2026 = {
+  socialSecurityRate: 0.062,
+  socialSecurityLimit: 184500,
+  medicareRate: 0.0145,
+  additionalMedicareRate: 0.009,
+  additionalMedicareThresholdSingle: 200000,
+  additionalMedicareThresholdJoint: 250000,
+  additionalMedicareThresholdSeparate: 125000,
+};
+
+function getFederalBrackets(taxYear: TaxYear) {
+  if (taxYear === 2024) return FEDERAL_TAX_BRACKETS_2024;
+  if (taxYear === 2025) return FEDERAL_TAX_BRACKETS_2025;
+  return FEDERAL_TAX_BRACKETS_2026;
+}
+
+function getStandardDeductions(taxYear: TaxYear) {
+  if (taxYear === 2024) return STANDARD_DEDUCTIONS_2024;
+  if (taxYear === 2025) return STANDARD_DEDUCTIONS_2025;
+  return STANDARD_DEDUCTIONS_2026;
+}
+
+function getFica(taxYear: TaxYear) {
+  if (taxYear === 2024) return FICA_2024;
+  if (taxYear === 2025) return FICA_2025;
+  return FICA_2026;
+}
+
+/**
+ * State income tax summary by state, derived from the 2026 state tables in
+ * ./stateTax2026.ts (STATE_INCOME_TAX_RULES_2026).
+ * - `flatRate`: the single non-zero rate for flat-tax states (Massachusetts:
+ *   5%, with its 4% surtax shown in `topRate`)
+ * - `topRate`: highest marginal rate (single filer)
+ * - `brackets`: single-filer brackets
+ * States with no tax on wages: AK, FL, NV, NH, SD, TN, TX, WA, WY.
  */
 export const STATE_TAX_INFO: Record<USState, { 
   hasIncomeTax: boolean; 
   flatRate?: number; 
   topRate?: number;
   brackets?: { min: number; max: number; rate: number }[];
-}> = {
-  'AL': { hasIncomeTax: true, topRate: 0.05 },
-  'AK': { hasIncomeTax: false },
-  'AZ': { hasIncomeTax: true, flatRate: 0.025 },
-  'AR': { hasIncomeTax: true, topRate: 0.039 },
-  'CA': { hasIncomeTax: true, topRate: 0.133 },
-  'CO': { hasIncomeTax: true, flatRate: 0.044 },
-  'CT': { hasIncomeTax: true, topRate: 0.0699 },
-  'DE': { hasIncomeTax: true, topRate: 0.066 },
-  'DC': { hasIncomeTax: true, topRate: 0.1075 },
-  'FL': { hasIncomeTax: false },
-  'GA': { hasIncomeTax: true, flatRate: 0.0549 },
-  'HI': { hasIncomeTax: true, topRate: 0.11 },
-  'ID': { hasIncomeTax: true, flatRate: 0.058 },
-  'IL': { hasIncomeTax: true, flatRate: 0.0495 },
-  'IN': { hasIncomeTax: true, flatRate: 0.0305 },
-  'IA': { hasIncomeTax: true, topRate: 0.057 },
-  'KS': { hasIncomeTax: true, topRate: 0.057 },
-  'KY': { hasIncomeTax: true, flatRate: 0.04 },
-  'LA': { hasIncomeTax: true, topRate: 0.0425 },
-  'ME': { hasIncomeTax: true, topRate: 0.0715 },
-  'MD': { hasIncomeTax: true, topRate: 0.0575 },
-  'MA': { hasIncomeTax: true, flatRate: 0.09 },
-  'MI': { hasIncomeTax: true, flatRate: 0.0425 },
-  'MN': { hasIncomeTax: true, topRate: 0.0985 },
-  'MS': { hasIncomeTax: true, flatRate: 0.047 },
-  'MO': { hasIncomeTax: true, topRate: 0.048 },
-  'MT': { hasIncomeTax: true, topRate: 0.059 },
-  'NE': { hasIncomeTax: true, topRate: 0.0584 },
-  'NV': { hasIncomeTax: false },
-  'NH': { hasIncomeTax: false }, // No tax on wages (only dividends/interest, phasing out)
-  'NJ': { hasIncomeTax: true, topRate: 0.1075 },
-  'NM': { hasIncomeTax: true, topRate: 0.059 },
-  'NY': { hasIncomeTax: true, topRate: 0.109 },
-  'NC': { hasIncomeTax: true, flatRate: 0.0475 },
-  'ND': { hasIncomeTax: true, topRate: 0.025 },
-  'OH': { hasIncomeTax: true, topRate: 0.035 },
-  'OK': { hasIncomeTax: true, topRate: 0.0475 },
-  'OR': { hasIncomeTax: true, topRate: 0.099 },
-  'PA': { hasIncomeTax: true, flatRate: 0.0307 },
-  'RI': { hasIncomeTax: true, topRate: 0.0599 },
-  'SC': { hasIncomeTax: true, topRate: 0.064 },
-  'SD': { hasIncomeTax: false },
-  'TN': { hasIncomeTax: false }, // No tax on wages
-  'TX': { hasIncomeTax: false },
-  'UT': { hasIncomeTax: true, flatRate: 0.0465 },
-  'VT': { hasIncomeTax: true, topRate: 0.0875 },
-  'VA': { hasIncomeTax: true, topRate: 0.0575 },
-  'WA': { hasIncomeTax: false },
-  'WV': { hasIncomeTax: true, topRate: 0.0512 },
-  'WI': { hasIncomeTax: true, topRate: 0.0765 },
-  'WY': { hasIncomeTax: false },
-};
+}> = Object.fromEntries(
+  (Object.keys(STATE_INCOME_TAX_RULES_2026) as USState[]).map((code) => {
+    const rule = STATE_INCOME_TAX_RULES_2026[code];
+    if (rule.type === 'none' || !rule.brackets) return [code, { hasIncomeTax: false }];
+    const single = rule.brackets.single;
+    const brackets = single.map((br, i) => ({
+      min: br.min,
+      max: single[i + 1]?.min ?? Infinity,
+      rate: br.rate,
+    }));
+    const positiveRates = single.map((br) => br.rate).filter((r) => r > 0);
+    const topRate = Math.max(...positiveRates);
+    const flatRate = rule.type === 'flat' ? Math.min(...positiveRates) : undefined;
+    return [code, { hasIncomeTax: true, flatRate, topRate, brackets }];
+  })
+) as Record<USState, { hasIncomeTax: boolean; flatRate?: number; topRate?: number; brackets?: { min: number; max: number; rate: number }[] }>;
 
 /**
  * States with no income tax
@@ -489,6 +582,16 @@ export const STATE_NAMES: Record<USState, string> = {
 // ============================================================================
 
 /**
+ * Hours per week for hourly pay: an explicit 0 means $0; missing or non-finite
+ * values fall back to 40.
+ */
+function resolveHoursPerWeek(hoursPerWeek: number | undefined): number {
+  return typeof hoursPerWeek === 'number' && Number.isFinite(hoursPerWeek) ? hoursPerWeek : 40;
+}
+
+const FILING_STATUSES: FilingStatus[] = ['single', 'married_jointly', 'married_separately', 'head_of_household'];
+
+/**
  * Calculate annual gross income from inputs
  */
 export function calculateAnnualGross(inputs: PaycheckInputs): number {
@@ -496,8 +599,7 @@ export function calculateAnnualGross(inputs: PaycheckInputs): number {
     return inputs.annualSalary || 0;
   } else {
     const hourlyRate = inputs.hourlyRate || 0;
-    const hoursPerWeek = inputs.hoursPerWeek || 40;
-    return hourlyRate * hoursPerWeek * 52;
+    return hourlyRate * resolveHoursPerWeek(inputs.hoursPerWeek) * 52;
   }
 }
 
@@ -507,11 +609,9 @@ export function calculateAnnualGross(inputs: PaycheckInputs): number {
 export function calculateFederalTax(
   taxableIncome: number,
   filingStatus: FilingStatus,
-  taxYear: 2024 | 2025 = 2025
+  taxYear: TaxYear = 2026
 ): { tax: number; marginalRate: number } {
-  const brackets = taxYear === 2024 
-    ? FEDERAL_TAX_BRACKETS_2024[filingStatus]
-    : FEDERAL_TAX_BRACKETS_2025[filingStatus];
+  const brackets = getFederalBrackets(taxYear)[filingStatus];
   
   let tax = 0;
   let marginalRate = 0;
@@ -532,34 +632,14 @@ export function calculateFederalTax(
 }
 
 /**
- * Calculate state income tax (simplified model)
- */
-export function calculateStateTax(
-  taxableIncome: number,
-  state: USState
-): { tax: number; marginalRate: number } {
-  const stateInfo = STATE_TAX_INFO[state];
-  
-  if (!stateInfo.hasIncomeTax) {
-    return { tax: 0, marginalRate: 0 };
-  }
-  
-  // Use flat rate if available, otherwise use top marginal rate as approximation
-  const rate = stateInfo.flatRate || stateInfo.topRate || 0;
-  const tax = taxableIncome * rate;
-  
-  return { tax: Math.max(0, tax), marginalRate: rate };
-}
-
-/**
  * Calculate Social Security tax
  */
 export function calculateSocialSecurityTax(
   annualGross: number,
   ytdGrossIncome: number = 0,
-  taxYear: 2024 | 2025 = 2025
+  taxYear: TaxYear = 2026
 ): number {
-  const fica = taxYear === 2024 ? FICA_2024 : FICA_2025;
+  const fica = getFica(taxYear);
   const limit = fica.socialSecurityLimit;
   
   // Already earned up to the limit this year?
@@ -578,9 +658,9 @@ export function calculateSocialSecurityTax(
 export function calculateMedicareTax(
   annualGross: number,
   filingStatus: FilingStatus,
-  taxYear: 2024 | 2025 = 2025
+  taxYear: TaxYear = 2026
 ): { baseTax: number; additionalTax: number } {
-  const fica = taxYear === 2024 ? FICA_2024 : FICA_2025;
+  const fica = getFica(taxYear);
   
   // Base Medicare tax on all wages
   const baseTax = annualGross * fica.medicareRate;
@@ -710,6 +790,13 @@ function buildDeductionBreakdown(
  * ```
  */
 export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
+  if (!FILING_STATUSES.includes(inputs.filingStatus)) {
+    throw new Error(`Unsupported filing status: ${String(inputs.filingStatus)}`);
+  }
+  if (!Object.prototype.hasOwnProperty.call(PAY_PERIODS_PER_YEAR, inputs.payFrequency)) {
+    throw new Error(`Unsupported pay frequency: ${String(inputs.payFrequency)}`);
+  }
+  const taxYear: TaxYear = inputs.taxYear ?? 2026;
   const payPeriods = PAY_PERIODS_PER_YEAR[inputs.payFrequency];
   const annualGross = calculateAnnualGross(inputs);
   const grossPerPaycheck = annualGross / payPeriods;
@@ -719,46 +806,105 @@ export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
   const annualPreTaxDeductions = preTaxDeductionsPerPaycheck * payPeriods;
   
   // Taxable income (gross minus pre-tax deductions and standard deduction)
-  const standardDeduction = STANDARD_DEDUCTIONS_2025[inputs.filingStatus];
+  const standardDeduction = getStandardDeductions(taxYear)[inputs.filingStatus];
   const taxableIncome = Math.max(0, annualGross - annualPreTaxDeductions - standardDeduction);
   
   // Calculate federal tax
   let federalTaxAnnual = 0;
   let marginalFederalRate = 0;
   if (!inputs.federalExempt) {
-    const federal = calculateFederalTax(taxableIncome, inputs.filingStatus, 2025);
+    const federal = calculateFederalTax(taxableIncome, inputs.filingStatus, taxYear);
     federalTaxAnnual = federal.tax;
     marginalFederalRate = federal.marginalRate;
   }
   
-  // Calculate state tax
+  // Calculate state tax from wages with the state's own deductions and
+  // exemptions (2026 state tables regardless of the federal taxYear)
+  const pre = inputs.preTaxDeductions ?? {};
   let stateTaxAnnual = 0;
   let marginalStateRate = 0;
+  let stateTaxableIncome = 0;
+  let stateTaxDataYear: number | undefined;
   if (!inputs.stateExempt) {
-    const state = calculateStateTax(taxableIncome, inputs.state);
+    const state = calculateStateIncomeTax2026(inputs.state, inputs.filingStatus, annualGross, {
+      traditional401k: (pre.traditional401k || 0) * payPeriods,
+      traditional403b: (pre.traditional403b || 0) * payPeriods,
+      hsa: (pre.hsa || 0) * payPeriods,
+      commuterBenefits: (pre.commuterBenefits || 0) * payPeriods,
+      other: Math.max(0, annualPreTaxDeductions -
+        ((pre.traditional401k || 0) + (pre.traditional403b || 0) + (pre.hsa || 0) + (pre.commuterBenefits || 0)) * payPeriods),
+    });
     stateTaxAnnual = state.tax;
     marginalStateRate = state.marginalRate;
+    stateTaxableIncome = state.taxableIncome;
+    stateTaxDataYear = state.dataYear;
+  }
+
+  const warnings: string[] = [];
+  if (annualPreTaxDeductions > annualGross) {
+    warnings.push('Pre-tax deductions are larger than gross pay, so take-home pay is negative. Check the per-paycheck amounts.');
+  }
+  // Elective deferrals (traditional + Roth 401(k)/403(b)) against the 2026
+  // employee limit (only checked for taxYear 2026, the year the limits are for);
+  // age is unknown, so catch-up limits are mentioned, not applied
+  const annualDeferrals = ((pre.traditional401k || 0) + (pre.traditional403b || 0) +
+    (inputs.postTaxDeductions?.roth401k || 0) + (inputs.postTaxDeductions?.roth403b || 0)) * payPeriods;
+  const fmtUsd = (n: number): string => `$${Math.round(n).toLocaleString('en-US')}`;
+  if (taxYear === 2026 && annualDeferrals > getDeferralLimit()) {
+    warnings.push(
+      `401(k)/403(b) contributions total ${fmtUsd(annualDeferrals)} a year, above the 2026 employee limit of ` +
+      `${fmtUsd(getDeferralLimit())} (${fmtUsd(getDeferralLimit(50))} at age 50+, ${fmtUsd(getDeferralLimit(60))} at ages 60–63).`
+    );
   }
   
   // Calculate FICA taxes (on gross, not taxable income)
-  const ficaGross = annualGross - annualPreTaxDeductions; // Some pre-tax deductions don't reduce FICA
+  // Traditional 401(k)/403(b) deferrals reduce income-tax wages but are still
+  // subject to Social Security and Medicare (IRC §3121(v)(1)(A)); Section 125
+  // cafeteria-plan items (health/dental/vision, HSA, FSA) and commuter benefits do reduce FICA wages.
+  const annualRetirementDeferrals =
+    ((inputs.preTaxDeductions?.traditional401k || 0) + (inputs.preTaxDeductions?.traditional403b || 0)) * payPeriods;
+  const ficaGross = Math.max(0, annualGross - annualPreTaxDeductions + annualRetirementDeferrals);
   let socialSecurityAnnual = 0;
   let medicareAnnual = 0;
   let additionalMedicareAnnual = 0;
+  let additionalMedicareLiability = 0;
   
   if (!inputs.ficaExempt) {
-    socialSecurityAnnual = calculateSocialSecurityTax(ficaGross, inputs.ytdGrossIncome || 0, 2025);
-    const medicare = calculateMedicareTax(ficaGross, inputs.filingStatus, 2025);
+    socialSecurityAnnual = calculateSocialSecurityTax(ficaGross, inputs.ytdGrossIncome || 0, taxYear);
+    const medicare = calculateMedicareTax(ficaGross, inputs.filingStatus, taxYear);
     medicareAnnual = medicare.baseTax;
-    additionalMedicareAnnual = medicare.additionalTax;
+    additionalMedicareLiability = medicare.additionalTax;
+    // Employers withhold 0.9% on Medicare wages over $200,000 regardless of
+    // filing status (IRC §3102(f)); the paycheck reflects withholding.
+    const fica = getFica(taxYear);
+    additionalMedicareAnnual = Math.max(0, ficaGross - fica.additionalMedicareThresholdSingle) * fica.additionalMedicareRate;
   }
+
+  // Mandatory state employee payroll contributions for the WORK state (this
+  // calculator assumes the selected state is both work and residence state).
+  // Each program picks its own wage definition; year-to-date wages use up
+  // annual caps the same way they do for Social Security. Unknown state codes
+  // contribute nothing here; the state income tax step above rejects them
+  // unless the user is state-exempt.
+  const payroll = Object.prototype.hasOwnProperty.call(STATE_INCOME_TAX_RULES_2026, inputs.state)
+    ? calculateStatePayrollContributions2026(
+        inputs.state,
+        {
+          fica: ficaGross,
+          gross: annualGross,
+          incomeTax: Math.max(0, annualGross - annualPreTaxDeductions),
+        },
+        inputs.ytdGrossIncome || 0
+      )
+    : { total: 0, items: [] };
+  const statePayrollAnnual = payroll.total;
   
   // Calculate post-tax deductions
   const postTaxDeductionsPerPaycheck = sumPostTaxDeductions(inputs.postTaxDeductions);
   const annualPostTaxDeductions = postTaxDeductionsPerPaycheck * payPeriods;
   
   // Total taxes
-  const totalAnnualTaxes = federalTaxAnnual + stateTaxAnnual + socialSecurityAnnual + medicareAnnual + additionalMedicareAnnual;
+  const totalAnnualTaxes = federalTaxAnnual + stateTaxAnnual + socialSecurityAnnual + medicareAnnual + additionalMedicareAnnual + statePayrollAnnual;
   
   // Total deductions
   const totalAnnualDeductions = annualPreTaxDeductions + annualPostTaxDeductions;
@@ -803,6 +949,13 @@ export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
     annualAmount: medicareAnnual,
   };
   
+  const statePayrollContributions: TaxBreakdown = {
+    name: `State Payroll Contributions (${inputs.state})`,
+    amount: statePayrollAnnual / payPeriods,
+    rate: annualGross > 0 ? statePayrollAnnual / annualGross : 0,
+    annualAmount: statePayrollAnnual,
+  };
+
   const additionalMedicareTax: TaxBreakdown = {
     name: 'Additional Medicare',
     amount: additionalMedicareAnnual / payPeriods,
@@ -820,6 +973,9 @@ export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
   if (additionalMedicareAnnual > 0) {
     taxBreakdown.push(additionalMedicareTax);
   }
+  if (statePayrollAnnual > 0) {
+    taxBreakdown.push(statePayrollContributions);
+  }
   
   const deductionBreakdown = buildDeductionBreakdown(
     inputs.preTaxDeductions,
@@ -833,8 +989,10 @@ export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
   const deductionPercentage = annualGross > 0 ? (totalAnnualDeductions / annualGross) * 100 : 0;
   const takeHomePercentage = annualGross > 0 ? (annualNet / annualGross) * 100 : 0;
   
-  // Hourly equivalent (based on 2080 working hours/year = 40 hrs × 52 weeks)
-  const hourlyEquivalent = annualNet / 2080;
+  // Net hourly equivalent: hours actually worked for hourly pay, otherwise
+  // 2080 hours/year (40 hrs × 52 weeks)
+  const annualHours = inputs.payType === 'hourly' ? resolveHoursPerWeek(inputs.hoursPerWeek) * 52 : 2080;
+  const hourlyEquivalent = annualHours > 0 ? annualNet / annualHours : 0;
   
   return {
     // Pay period amounts
@@ -858,6 +1016,9 @@ export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
     socialSecurityTax,
     medicareTax,
     additionalMedicareTax,
+    additionalMedicareLiability,
+    statePayrollContributions,
+    statePayrollContributionItems: payroll.items,
     taxBreakdown,
     
     // Deduction breakdown
@@ -871,6 +1032,11 @@ export function calculatePaycheck(inputs: PaycheckInputs): PaycheckResult {
     // Conversion helpers
     hourlyEquivalent,
     payPeriodsPerYear: payPeriods,
+    taxableIncome,
+    taxYear,
+    stateTaxableIncome,
+    stateTaxDataYear,
+    ...(warnings.length > 0 ? { warnings } : {}),
     
     // Percentages
     taxPercentage,
@@ -997,15 +1163,13 @@ export function compareStates(
 export function getTaxBracketInfo(
   taxableIncome: number,
   filingStatus: FilingStatus,
-  taxYear: 2024 | 2025 = 2025
+  taxYear: TaxYear = 2026
 ): {
   currentBracket: { rate: number; min: number; max: number };
   nextBracket: { rate: number; min: number; max: number } | null;
   incomeUntilNextBracket: number;
 } {
-  const brackets = taxYear === 2024 
-    ? FEDERAL_TAX_BRACKETS_2024[filingStatus]
-    : FEDERAL_TAX_BRACKETS_2025[filingStatus];
+  const brackets = getFederalBrackets(taxYear)[filingStatus];
   
   let currentBracket = brackets[0]!;
   let nextBracket: typeof currentBracket | null = null;

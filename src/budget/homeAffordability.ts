@@ -343,33 +343,47 @@ export const PMI_RATES: Record<string, number> = {
 };
 
 /**
- * FHA MIP (Mortgage Insurance Premium) rates
- * Upfront: 1.75% of loan amount
- * Annual: varies by loan term and LTV
+ * FHA MIP (Mortgage Insurance Premium) rates, HUD Mortgagee Letter 2023-05
+ * (case numbers endorsed on or after March 20, 2023; HUD Handbook 4000.1).
+ * Upfront: 1.75% of the base loan amount.
+ * Annual: varies by term (≤15 vs >15 years), base loan amount
+ * (≤ vs > $726,200) and LTV. "30year" keys cover every term over 15 years.
  */
 export const FHA_MIP = {
   upfront: 0.0175,
+  /** Base loan amount above which the high-balance annual rates apply */
+  highBalanceThreshold: 726200,
   annual: {
-    '30year_over95ltv': 0.0085, // 0.85%
-    '30year_under95ltv': 0.008, // 0.80%
-    '15year_over90ltv': 0.007, // 0.70%
-    '15year_under90ltv': 0.0045, // 0.45%
+    // Term > 15 years, base loan ≤ $726,200
+    '30year_over95ltv': 0.0055, // 0.55%
+    '30year_under95ltv': 0.005, // 0.50%
+    // Term > 15 years, base loan > $726,200
+    '30year_over95ltv_highBalance': 0.0075, // 0.75%
+    '30year_under95ltv_highBalance': 0.007, // 0.70%
+    // Term ≤ 15 years, base loan ≤ $726,200
+    '15year_over90ltv': 0.004, // 0.40%
+    '15year_under90ltv': 0.0015, // 0.15%
+    // Term ≤ 15 years, base loan > $726,200
+    '15year_over90ltv_highBalance': 0.0065, // 0.65%
+    '15year_78to90ltv_highBalance': 0.004, // 0.40%
+    '15year_under78ltv_highBalance': 0.0015, // 0.15%
   },
 };
 
 /**
- * VA Funding Fee rates (one-time)
+ * VA Funding Fee rates for purchase loans (one-time), per VA's current
+ * schedule (38 U.S.C. 3729, loans closed on or after April 7, 2023)
  */
 export const VA_FUNDING_FEE = {
   firstUse: {
-    downPaymentUnder5: 0.023, // 2.3%
-    downPayment5to10: 0.0165, // 1.65%
-    downPaymentOver10: 0.0140, // 1.4%
+    downPaymentUnder5: 0.0215, // 2.15%
+    downPayment5to10: 0.015, // 1.5%
+    downPaymentOver10: 0.0125, // 1.25%
   },
   subsequentUse: {
-    downPaymentUnder5: 0.036, // 3.6%
-    downPayment5to10: 0.0165, // 1.65%
-    downPaymentOver10: 0.0140, // 1.4%
+    downPaymentUnder5: 0.033, // 3.3%
+    downPayment5to10: 0.015, // 1.5%
+    downPaymentOver10: 0.0125, // 1.25%
   },
 };
 
@@ -446,17 +460,25 @@ export function calculateFHAMIP(
 
   const upfront = loanAmount * FHA_MIP.upfront;
 
+  const highBalance = loanAmount > FHA_MIP.highBalanceThreshold;
+  const rates = FHA_MIP.annual;
+
   let annualRate: number;
   if (loanTermYears <= 15) {
-    annualRate =
-      ltv > 0.9
-        ? FHA_MIP.annual['15year_over90ltv']
-        : FHA_MIP.annual['15year_under90ltv'];
+    if (highBalance) {
+      annualRate =
+        ltv > 0.9
+          ? rates['15year_over90ltv_highBalance']
+          : ltv > 0.78
+            ? rates['15year_78to90ltv_highBalance']
+            : rates['15year_under78ltv_highBalance'];
+    } else {
+      annualRate = ltv > 0.9 ? rates['15year_over90ltv'] : rates['15year_under90ltv'];
+    }
+  } else if (highBalance) {
+    annualRate = ltv > 0.95 ? rates['30year_over95ltv_highBalance'] : rates['30year_under95ltv_highBalance'];
   } else {
-    annualRate =
-      ltv > 0.95
-        ? FHA_MIP.annual['30year_over95ltv']
-        : FHA_MIP.annual['30year_under95ltv'];
+    annualRate = ltv > 0.95 ? rates['30year_over95ltv'] : rates['30year_under95ltv'];
   }
 
   const monthly = (loanAmount * annualRate) / 12;
@@ -565,9 +587,203 @@ function getDTIStatus(
   };
 }
 
+interface HousingCostParams {
+  downPayment: number;
+  interestRate: number;
+  loanTermYears: number;
+  loanType: LoanType;
+  propertyTaxRate: number;
+  homeInsuranceRate: number;
+  monthlyHOA: number;
+  creditScore: number;
+  includePMI: boolean;
+}
+
+/**
+ * Monthly housing cost components (P&I, tax, insurance, PMI/MIP, HOA) for a price
+ */
+function calculateMonthlyHousingBreakdown(
+  price: number,
+  p: HousingCostParams
+): { principalAndInterest: number; propertyTax: number; homeInsurance: number; pmi: number; hoa: number } {
+  const loanAmount = Math.max(0, price - p.downPayment);
+  const downPaymentPercent = price > 0 ? p.downPayment / price : 0;
+  const principalAndInterest = calculateMonthlyMortgagePayment(loanAmount, p.interestRate, p.loanTermYears);
+  const propertyTax = (price * p.propertyTaxRate) / 12;
+  const homeInsurance = (price * p.homeInsuranceRate) / 12;
+  let pmi = 0;
+  if (loanAmount > 0 && p.loanType === 'conventional' && p.includePMI && downPaymentPercent < 0.2) {
+    pmi = calculatePMI(loanAmount, price, p.creditScore);
+  } else if (loanAmount > 0 && p.loanType === 'fha') {
+    pmi = calculateFHAMIP(loanAmount, price, p.loanTermYears as LoanTermYears).monthly;
+  }
+  return { principalAndInterest, propertyTax, homeInsurance, pmi, hoa: p.monthlyHOA };
+}
+
+/**
+ * Total monthly housing cost (P&I + tax + insurance + PMI/MIP + HOA) for a price
+ */
+function calculateMonthlyHousingCost(price: number, p: HousingCostParams): number {
+  const b = calculateMonthlyHousingBreakdown(price, p);
+  return b.principalAndInterest + b.propertyTax + b.homeInsurance + b.pmi + b.hoa;
+}
+
+/**
+ * Highest price whose housing cost fits within maxHousingPayment.
+ * Housing cost rises with price (PMI/MIP tiers only add cost as price
+ * rises), so bisection converges. Returns 0 when nothing fits
+ * (e.g. existing debts or HOA already use the whole budget).
+ */
+function solveMaxHomePrice(maxHousingPayment: number, housingCost: (price: number) => number): number {
+  if (!(maxHousingPayment > 0) || housingCost(0) > maxHousingPayment) return 0;
+  let low = 0;
+  let high = 100000;
+  while (housingCost(high) <= maxHousingPayment && high < 1e10) high *= 2;
+  for (let i = 0; i < 100 && high - low > 1; i++) {
+    const mid = (low + high) / 2;
+    if (housingCost(mid) <= maxHousingPayment) low = mid;
+    else high = mid;
+  }
+  return low;
+}
+
 // ============================================================================
 // Main Calculation Functions
 // ============================================================================
+
+/**
+ * Back-end DTI (as a decimal) up to which a home over the standard limits is
+ * treated as a "stretch" rather than out of reach. Some lenders approve up
+ * to about 50% total DTI with strong compensating factors.
+ */
+export const STRETCH_BACK_END_DTI_CAP = 0.5;
+
+/**
+ * Affordability analysis for one specific home price
+ */
+export interface TargetPriceAnalysis {
+  /** Home price analysed */
+  targetHomePrice: number;
+  /** Loan amount (price minus down payment, floored at 0) */
+  loanAmount: number;
+  /** Down payment as a percentage of price (e.g. 20 for 20%) */
+  downPaymentPercent: number;
+  /** Monthly housing cost components (unrounded) */
+  monthlyBreakdown: MonthlyPaymentBreakdown;
+  /** Total monthly housing cost (PITI + PMI/MIP + HOA) */
+  monthlyHousing: number;
+  /** Housing cost plus other monthly debts */
+  totalMonthly: number;
+  /** Front-end DTI as a percentage; Infinity when income is 0 */
+  frontEndRatio: number;
+  /** Back-end DTI as a percentage; Infinity when income is 0 */
+  backEndRatio: number;
+  /** Front-end limit as a percentage */
+  frontEndLimit: number;
+  /** Back-end limit as a percentage */
+  backEndLimit: number;
+  /** Minimum down payment for the loan type, as a percentage */
+  minDownPaymentPercent: number;
+  /** Minimum down payment for this price, in dollars */
+  minDownPaymentRequired: number;
+  /** How far the down payment falls short of the minimum (0 if it meets it) */
+  downPaymentShortfall: number;
+  /** Whether the down payment meets the loan type's minimum */
+  meetsMinDown: boolean;
+  /** Annual income needed so both DTI limits are met (whichever binds) */
+  requiredAnnualIncome: number;
+  /** requiredAnnualIncome minus actual income (negative = income to spare) */
+  incomeGap: number;
+  /** Meets the minimum down payment and both DTI limits */
+  isAffordable: boolean;
+  /** Meets the minimum down payment, exceeds a DTI limit, but back-end DTI ≤ STRETCH_BACK_END_DTI_CAP */
+  isStretch: boolean;
+}
+
+/**
+ * Analyse whether a specific home price is affordable, using the same
+ * housing-cost model, DTI limits and minimum down payment as
+ * calculateHomeAffordability.
+ *
+ * @param inputs - Same inputs as calculateHomeAffordability (rates as decimals)
+ * @param targetHomePrice - Home price to analyse
+ */
+export function analyzeTargetHomePrice(
+  inputs: HomeAffordabilityInputs,
+  targetHomePrice: number
+): TargetPriceAnalysis {
+  const {
+    annualIncome,
+    monthlyDebts,
+    downPayment,
+    interestRate,
+    loanTermYears = 30,
+    loanType = 'conventional',
+    propertyTaxRate = 0.0125,
+    homeInsuranceRate = 0.0035,
+    monthlyHOA = 0,
+    creditScore = 700,
+    includePMI = true,
+    customFrontEndDTI,
+    customBackEndDTI,
+  } = inputs;
+
+  const monthlyIncome = annualIncome / 12;
+  const frontEndLimit = customFrontEndDTI ?? DTI_LIMITS[loanType].frontEnd;
+  const backEndLimit = customBackEndDTI ?? DTI_LIMITS[loanType].backEnd;
+
+  const breakdown = calculateMonthlyHousingBreakdown(targetHomePrice, {
+    downPayment,
+    interestRate,
+    loanTermYears,
+    loanType,
+    propertyTaxRate,
+    homeInsuranceRate,
+    monthlyHOA,
+    creditScore,
+    includePMI,
+  });
+  const monthlyHousing =
+    breakdown.principalAndInterest + breakdown.propertyTax + breakdown.homeInsurance + breakdown.pmi + breakdown.hoa;
+  const totalMonthly = monthlyHousing + monthlyDebts;
+
+  const frontEndRatio = monthlyIncome > 0 ? (monthlyHousing / monthlyIncome) * 100 : Infinity;
+  const backEndRatio = monthlyIncome > 0 ? (totalMonthly / monthlyIncome) * 100 : Infinity;
+
+  // The loan type's minimum down payment applies regardless of DTI
+  const minDownPaymentRequired = targetHomePrice * MIN_DOWN_PAYMENT[loanType];
+  const downPaymentShortfall = Math.max(0, minDownPaymentRequired - downPayment);
+  const meetsMinDown = downPaymentShortfall === 0;
+
+  // Lenders apply both the front-end (housing) and back-end (total debt) limits
+  const isAffordable =
+    meetsMinDown && frontEndRatio <= frontEndLimit * 100 && backEndRatio <= backEndLimit * 100;
+  const isStretch = meetsMinDown && !isAffordable && backEndRatio <= STRETCH_BACK_END_DTI_CAP * 100;
+
+  // Income at which whichever limit binds is exactly met
+  const requiredAnnualIncome = Math.max(monthlyHousing / frontEndLimit, totalMonthly / backEndLimit) * 12;
+
+  return {
+    targetHomePrice,
+    loanAmount: Math.max(0, targetHomePrice - downPayment),
+    downPaymentPercent: targetHomePrice > 0 ? (downPayment / targetHomePrice) * 100 : 0,
+    monthlyBreakdown: { ...breakdown, totalHousing: monthlyHousing, totalMonthly },
+    monthlyHousing,
+    totalMonthly,
+    frontEndRatio,
+    backEndRatio,
+    frontEndLimit: frontEndLimit * 100,
+    backEndLimit: backEndLimit * 100,
+    minDownPaymentPercent: MIN_DOWN_PAYMENT[loanType] * 100,
+    minDownPaymentRequired,
+    downPaymentShortfall,
+    meetsMinDown,
+    requiredAnnualIncome,
+    incomeGap: requiredAnnualIncome - annualIncome,
+    isAffordable,
+    isStretch,
+  };
+}
 
 /**
  * Calculate home affordability based on income, debts, and down payment
@@ -629,71 +845,21 @@ export function calculateHomeAffordability(
     maxHousingFromBackEnd
   );
 
-  // Iteratively solve for max home price (accounting for PMI, taxes, insurance)
-  let maxHomePrice = 0;
-  let iteration = 0;
-  const maxIterations = 50;
-
-  // Start with an estimate based on pure P&I
-  let estimatedHomePrice = downPayment / 0.2; // Assume 20% down as starting point
-
-  while (iteration < maxIterations) {
-    iteration++;
-
-    const loanAmount = Math.max(0, estimatedHomePrice - downPayment);
-    const downPaymentPercent =
-      estimatedHomePrice > 0 ? downPayment / estimatedHomePrice : 0;
-
-    // Calculate P&I
-    const monthlyPI = calculateMonthlyMortgagePayment(
-      loanAmount,
+  // Solve for the highest price whose full housing cost (P&I, taxes,
+  // insurance, PMI/MIP, HOA) fits the housing budget
+  let maxHomePrice = solveMaxHomePrice(maxHousingPayment, (price) =>
+    calculateMonthlyHousingCost(price, {
+      downPayment,
       interestRate,
-      loanTermYears
-    );
-
-    // Calculate monthly property tax
-    const monthlyPropertyTax = (estimatedHomePrice * propertyTaxRate) / 12;
-
-    // Calculate monthly insurance
-    const monthlyInsurance = (estimatedHomePrice * homeInsuranceRate) / 12;
-
-    // Calculate PMI if applicable
-    let monthlyPMI = 0;
-    if (includePMI && downPaymentPercent < 0.2 && loanType === 'conventional') {
-      monthlyPMI = calculatePMI(loanAmount, estimatedHomePrice, creditScore);
-    } else if (loanType === 'fha') {
-      const fhaMIP = calculateFHAMIP(
-        loanAmount,
-        estimatedHomePrice,
-        loanTermYears
-      );
-      monthlyPMI = fhaMIP.monthly;
-    }
-
-    // Total housing payment
-    const totalHousing =
-      monthlyPI +
-      monthlyPropertyTax +
-      monthlyInsurance +
-      monthlyPMI +
-      monthlyHOA;
-
-    // Check if within budget
-    if (Math.abs(totalHousing - maxHousingPayment) < 1) {
-      maxHomePrice = estimatedHomePrice;
-      break;
-    }
-
-    // Adjust estimate
-    if (totalHousing > maxHousingPayment) {
-      estimatedHomePrice *= maxHousingPayment / totalHousing;
-    } else {
-      // Increase slightly
-      estimatedHomePrice *= 1 + (maxHousingPayment - totalHousing) / totalHousing / 2;
-    }
-
-    maxHomePrice = estimatedHomePrice;
-  }
+      loanTermYears,
+      loanType,
+      propertyTaxRate,
+      homeInsuranceRate,
+      monthlyHOA,
+      creditScore,
+      includePMI,
+    })
+  );
 
   // Round to nearest $1000
   maxHomePrice = Math.floor(maxHomePrice / 1000) * 1000;
@@ -722,16 +888,18 @@ export function calculateHomeAffordability(
 
   let monthlyPMI = 0;
   let annualPMI = 0;
-  const pmiRequired = downPaymentPercent < 0.2;
 
-  if (pmiRequired && loanType === 'conventional' && includePMI) {
+  if (loanAmount > 0 && downPaymentPercent < 0.2 && loanType === 'conventional' && includePMI) {
     monthlyPMI = calculatePMI(loanAmount, maxHomePrice, creditScore);
     annualPMI = monthlyPMI * 12;
-  } else if (loanType === 'fha') {
+  } else if (loanAmount > 0 && loanType === 'fha') {
     const fhaMIP = calculateFHAMIP(loanAmount, maxHomePrice, loanTermYears);
     monthlyPMI = fhaMIP.monthly;
     annualPMI = monthlyPMI * 12;
   }
+  // Mortgage insurance applies only when a premium is actually charged
+  // (VA/USDA have no monthly PMI even with <20% down)
+  const pmiRequired = monthlyPMI > 0;
 
   const totalHousing =
     monthlyPI +
@@ -752,8 +920,8 @@ export function calculateHomeAffordability(
   };
 
   // DTI Analysis
-  const frontEndRatio = totalHousing / monthlyIncome;
-  const backEndRatio = totalMonthly / monthlyIncome;
+  const frontEndRatio = monthlyIncome > 0 ? totalHousing / monthlyIncome : 0;
+  const backEndRatio = monthlyIncome > 0 ? totalMonthly / monthlyIncome : 0;
   const frontEndOK = frontEndRatio <= frontEndLimit;
   const backEndOK = backEndRatio <= backEndLimit;
 
@@ -788,7 +956,8 @@ export function calculateHomeAffordability(
         homeInsuranceRate,
         monthlyHOA,
         creditScore,
-        loanType
+        loanType,
+        includePMI
       );
 
   // Calculate loan comparisons (skip if in nested call to prevent recursion)
@@ -803,7 +972,8 @@ export function calculateHomeAffordability(
         propertyTaxRate,
         homeInsuranceRate,
         monthlyHOA,
-        creditScore
+        creditScore,
+        includePMI
       );
 
   // Stress test scenarios (skip if in nested call to prevent recursion)
@@ -818,7 +988,9 @@ export function calculateHomeAffordability(
         propertyTaxRate,
         homeInsuranceRate,
         monthlyHOA,
-        loanType
+        loanType,
+        creditScore,
+        includePMI
       );
 
   // Closing costs estimate (2-5% of home price)
@@ -900,7 +1072,8 @@ function calculateAffordabilityZones(
   homeInsuranceRate: number,
   monthlyHOA: number,
   creditScore: number,
-  loanType: LoanType
+  loanType: LoanType,
+  includePMI: boolean = true
 ): AffordabilityZone[] {
   const zones: AffordabilityZone[] = [];
 
@@ -944,49 +1117,27 @@ function calculateAffordabilityZones(
 
     if (maxHousingPayment <= 0) continue;
 
-    // Iteratively solve for home price
-    let homePrice = downPayment / 0.2;
-    for (let i = 0; i < 20; i++) {
-      const loanAmount = Math.max(0, homePrice - downPayment);
-      const monthlyPI = calculateMonthlyMortgagePayment(
-        loanAmount,
-        interestRate,
-        loanTermYears
-      );
-      const monthlyTax = (homePrice * propertyTaxRate) / 12;
-      const monthlyIns = (homePrice * homeInsuranceRate) / 12;
-      const downPaymentPercent = homePrice > 0 ? downPayment / homePrice : 0;
-      const monthlyPMI =
-        downPaymentPercent < 0.2 && loanType === 'conventional'
-          ? calculatePMI(loanAmount, homePrice, creditScore)
-          : 0;
-
-      const totalHousing =
-        monthlyPI + monthlyTax + monthlyIns + monthlyPMI + monthlyHOA;
-
-      if (Math.abs(totalHousing - maxHousingPayment) < 10) break;
-
-      homePrice *= maxHousingPayment / totalHousing;
+    const costParams: HousingCostParams = {
+      downPayment,
+      interestRate,
+      loanTermYears,
+      loanType,
+      propertyTaxRate,
+      homeInsuranceRate,
+      monthlyHOA,
+      creditScore,
+      includePMI,
+    };
+    let homePrice = solveMaxHomePrice(maxHousingPayment, (price) =>
+      calculateMonthlyHousingCost(price, costParams)
+    );
+    // Same minimum-down-payment cap the main result applies
+    if (MIN_DOWN_PAYMENT[loanType] > 0) {
+      homePrice = Math.min(homePrice, downPayment / MIN_DOWN_PAYMENT[loanType]);
     }
-
     homePrice = Math.floor(homePrice / 1000) * 1000;
 
-    // Calculate monthly payment at this price
-    const loanAmount = Math.max(0, homePrice - downPayment);
-    const monthlyPI = calculateMonthlyMortgagePayment(
-      loanAmount,
-      interestRate,
-      loanTermYears
-    );
-    const monthlyTax = (homePrice * propertyTaxRate) / 12;
-    const monthlyIns = (homePrice * homeInsuranceRate) / 12;
-    const downPaymentPercent = homePrice > 0 ? downPayment / homePrice : 0;
-    const monthlyPMI =
-      downPaymentPercent < 0.2 && loanType === 'conventional'
-        ? calculatePMI(loanAmount, homePrice, creditScore)
-        : 0;
-    const totalHousing =
-      monthlyPI + monthlyTax + monthlyIns + monthlyPMI + monthlyHOA;
+    const totalHousing = calculateMonthlyHousingCost(homePrice, costParams);
     const totalMonthly = totalHousing + monthlyDebts;
     const actualBackEndDTI = totalMonthly / monthlyIncome;
 
@@ -1018,7 +1169,8 @@ function compareLoanTypes(
   propertyTaxRate: number,
   homeInsuranceRate: number,
   monthlyHOA: number,
-  creditScore: number
+  creditScore: number,
+  includePMI: boolean = true
 ): LoanComparison[] {
   const loanTypes: LoanType[] = ['conventional', 'fha', 'va'];
   const comparisons: LoanComparison[] = [];
@@ -1035,6 +1187,7 @@ function compareLoanTypes(
       homeInsuranceRate,
       monthlyHOA,
       creditScore,
+      includePMI,
       _skipNestedCalculations: true, // Prevent infinite recursion
     });
 
@@ -1095,7 +1248,9 @@ function calculateStressTest(
   propertyTaxRate: number,
   homeInsuranceRate: number,
   monthlyHOA: number,
-  loanType: LoanType
+  loanType: LoanType,
+  creditScore: number = 700,
+  includePMI: boolean = true
 ): StressTestScenario[] {
   const rateIncreases = [0, 0.005, 0.01, 0.015, 0.02]; // 0%, 0.5%, 1%, 1.5%, 2%
   const scenarios: StressTestScenario[] = [];
@@ -1111,6 +1266,8 @@ function calculateStressTest(
     propertyTaxRate,
     homeInsuranceRate,
     monthlyHOA,
+    creditScore,
+    includePMI,
     _skipNestedCalculations: true, // Prevent infinite recursion
   });
 
@@ -1129,6 +1286,8 @@ function calculateStressTest(
       propertyTaxRate,
       homeInsuranceRate,
       monthlyHOA,
+      creditScore,
+      includePMI,
       _skipNestedCalculations: true, // Prevent infinite recursion
     });
 

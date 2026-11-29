@@ -11,6 +11,7 @@
  * 
  * Documentation:
  * - Qualified dividend tax rates: https://www.irs.gov/publications/p550
+ * - 2026 brackets/breakpoints: IRS Rev. Proc. 2025-32
  * - Dividend yield = Annual Dividend / Share Price
  * - DRIP compounds by purchasing additional shares with dividends
  */
@@ -58,6 +59,8 @@ export interface DividendIncomeInputs {
   qualifiedDividendPercentage?: number;
   /** State income tax rate as percentage (0-13) */
   stateTaxRate?: number;
+  /** Other taxable income (excluding these dividends) used for the tax breakdown. Defaults to $75,000. */
+  taxableIncome?: number;
 }
 
 /**
@@ -122,6 +125,8 @@ export interface DividendTaxBreakdown {
   qualifiedDividendTax: number;
   /** Federal tax on ordinary dividends */
   ordinaryDividendTax: number;
+  /** 3.8% Net Investment Income Tax on dividends above the MAGI threshold */
+  niitTax: number;
   /** State tax on all dividends */
   stateTax: number;
   /** Total tax on dividends */
@@ -242,29 +247,55 @@ export function calculateAnnualDividendIncome(
 }
 
 /**
- * 2024 Qualified Dividend Tax Brackets (same as long-term capital gains)
+ * 2026 qualified dividend / long-term capital gains breakpoints (taxable income).
+ * 0% up to threshold15, 15% up to threshold20, 20% above.
+ * Source: IRS Rev. Proc. 2025-32 (tax year 2026).
  */
-const QUALIFIED_DIVIDEND_BRACKETS_2024: Record<DividendTaxFilingStatus, { threshold15: number; threshold20: number }> = {
-  single: { threshold15: 47025, threshold20: 518900 },
-  married_joint: { threshold15: 94050, threshold20: 583750 },
-  married_separate: { threshold15: 47025, threshold20: 291850 },
-  head_of_household: { threshold15: 63000, threshold20: 551350 },
+export const QUALIFIED_DIVIDEND_BRACKETS_2026: Record<DividendTaxFilingStatus, { threshold15: number; threshold20: number }> = {
+  single: { threshold15: 49450, threshold20: 545500 },
+  married_joint: { threshold15: 98900, threshold20: 613700 },
+  married_separate: { threshold15: 49450, threshold20: 306850 },
+  head_of_household: { threshold15: 66200, threshold20: 579600 },
 };
 
 /**
- * 2024 Ordinary Income Tax Brackets (simplified for dividend calculations)
+ * 2026 ordinary income tax brackets: [upper bound of bracket, rate].
+ * Source: IRS Rev. Proc. 2025-32 (tax year 2026).
  */
-const ORDINARY_INCOME_BRACKETS_2024: Record<DividendTaxFilingStatus, number[]> = {
-  single: [0.10, 0.12, 0.22, 0.24, 0.32, 0.35, 0.37],
-  married_joint: [0.10, 0.12, 0.22, 0.24, 0.32, 0.35, 0.37],
-  married_separate: [0.10, 0.12, 0.22, 0.24, 0.32, 0.35, 0.37],
-  head_of_household: [0.10, 0.12, 0.22, 0.24, 0.32, 0.35, 0.37],
+const ORDINARY_INCOME_BRACKETS_2026: Record<DividendTaxFilingStatus, Array<[number, number]>> = {
+  single: [[12400, 0.10], [50400, 0.12], [105700, 0.22], [201775, 0.24], [256225, 0.32], [640600, 0.35], [Infinity, 0.37]],
+  married_joint: [[24800, 0.10], [100800, 0.12], [211400, 0.22], [403550, 0.24], [512450, 0.32], [768700, 0.35], [Infinity, 0.37]],
+  married_separate: [[12400, 0.10], [50400, 0.12], [105700, 0.22], [201775, 0.24], [256225, 0.32], [384350, 0.35], [Infinity, 0.37]],
+  head_of_household: [[17700, 0.10], [67450, 0.12], [105700, 0.22], [201750, 0.24], [256200, 0.32], [640600, 0.35], [Infinity, 0.37]],
 };
 
 /**
- * Calculate qualified dividend tax rate based on income level
+ * Net Investment Income Tax (3.8%) MAGI thresholds (not inflation indexed).
+ * Source: IRC §1411; IRS Topic 559.
+ */
+export const NIIT_THRESHOLDS: Record<DividendTaxFilingStatus, number> = {
+  single: 200000,
+  married_joint: 250000,
+  married_separate: 125000,
+  head_of_household: 200000,
+};
+const NIIT_RATE = 0.038;
+
+function ordinaryIncomeTax(taxableIncome: number, filingStatus: DividendTaxFilingStatus): number {
+  let tax = 0;
+  let lower = 0;
+  for (const [upper, rate] of ORDINARY_INCOME_BRACKETS_2026[filingStatus]) {
+    if (taxableIncome <= lower) break;
+    tax += (Math.min(taxableIncome, upper) - lower) * rate;
+    lower = upper;
+  }
+  return tax;
+}
+
+/**
+ * Calculate qualified dividend tax rate based on income level (2026 breakpoints)
  * 
- * @param taxableIncome - Estimated taxable income
+ * @param taxableIncome - Taxable income including the dividends
  * @param filingStatus - Tax filing status
  * @returns Tax rate as decimal (0, 0.15, or 0.20)
  */
@@ -272,7 +303,7 @@ export function getQualifiedDividendTaxRate(
   taxableIncome: number,
   filingStatus: DividendTaxFilingStatus
 ): number {
-  const brackets = QUALIFIED_DIVIDEND_BRACKETS_2024[filingStatus];
+  const brackets = QUALIFIED_DIVIDEND_BRACKETS_2026[filingStatus];
   
   if (taxableIncome <= brackets.threshold15) {
     return 0; // 0% bracket
@@ -284,32 +315,34 @@ export function getQualifiedDividendTaxRate(
 }
 
 /**
- * Estimate ordinary income tax rate (simplified)
+ * Marginal ordinary income tax rate for a taxable income (2026 brackets)
  * 
- * @param taxableIncome - Estimated taxable income
+ * @param taxableIncome - Taxable income
  * @param filingStatus - Tax filing status
- * @returns Estimated marginal tax rate as decimal
+ * @returns Marginal tax rate as decimal
  */
 export function estimateOrdinaryTaxRate(
   taxableIncome: number,
   filingStatus: DividendTaxFilingStatus
 ): number {
-  // Simplified marginal rate estimation
-  if (taxableIncome <= 11600) return 0.10;
-  if (taxableIncome <= 47150) return 0.12;
-  if (taxableIncome <= 100525) return 0.22;
-  if (taxableIncome <= 191950) return 0.24;
-  if (taxableIncome <= 243725) return 0.32;
-  if (taxableIncome <= 609350) return 0.35;
+  for (const [upper, rate] of ORDINARY_INCOME_BRACKETS_2026[filingStatus]) {
+    if (taxableIncome <= upper) return rate;
+  }
   return 0.37;
 }
 
 /**
- * Calculate tax-adjusted dividend income
+ * Calculate tax-adjusted dividend income (federal 2026 rules + flat state rate)
+ *
+ * Ordinary (non-qualified) dividends are taxed at ordinary rates on top of
+ * your other income. Qualified dividends are stacked on top of all ordinary
+ * income and taxed 0% / 15% / 20% by the portion falling in each band.
+ * The 3.8% Net Investment Income Tax applies to the dividends above the
+ * MAGI threshold (taxable income plus dividends is used as the MAGI estimate).
  * 
  * @param grossDividendIncome - Total dividend income before taxes
  * @param qualifiedPercentage - Percentage of dividends that are qualified (0-100)
- * @param taxableIncome - Estimated total taxable income
+ * @param taxableIncome - Other taxable income, excluding these dividends
  * @param filingStatus - Tax filing status
  * @param stateTaxRate - State income tax rate as percentage
  * @returns Tax breakdown with net income
@@ -321,26 +354,38 @@ export function calculateDividendTaxBreakdown(
   filingStatus: DividendTaxFilingStatus,
   stateTaxRate: number = 0
 ): DividendTaxBreakdown {
-  const qualifiedDividends = grossDividendIncome * (qualifiedPercentage / 100);
-  const ordinaryDividends = grossDividendIncome - qualifiedDividends;
+  // Non-finite inputs are treated as 0 (and 100% qualified) instead of producing NaN
+  const gross = Number.isFinite(grossDividendIncome) ? Math.max(0, grossDividendIncome) : 0;
+  const otherIncome = Number.isFinite(taxableIncome) ? Math.max(0, taxableIncome) : 0;
+  const qualifiedShare = (Number.isFinite(qualifiedPercentage) ? Math.min(100, Math.max(0, qualifiedPercentage)) : 100) / 100;
+  const safeStateRate = Number.isFinite(stateTaxRate) ? Math.max(0, stateTaxRate) : 0;
+  const qualifiedDividends = gross * qualifiedShare;
+  const ordinaryDividends = gross - qualifiedDividends;
+
+  const ordinaryDividendTax =
+    ordinaryIncomeTax(otherIncome + ordinaryDividends, filingStatus) - ordinaryIncomeTax(otherIncome, filingStatus);
+
+  const { threshold15, threshold20 } = QUALIFIED_DIVIDEND_BRACKETS_2026[filingStatus];
+  const base = otherIncome + ordinaryDividends;
+  const top = base + qualifiedDividends;
+  const in15 = Math.max(0, Math.min(top, threshold20) - Math.max(base, threshold15));
+  const in20 = Math.max(0, top - Math.max(base, threshold20));
+  const qualifiedDividendTax = in15 * 0.15 + in20 * 0.2;
+
+  const niitTax = NIIT_RATE * Math.min(gross, Math.max(0, top - NIIT_THRESHOLDS[filingStatus]));
+  const stateTax = gross * (safeStateRate / 100);
   
-  const qualifiedRate = getQualifiedDividendTaxRate(taxableIncome, filingStatus);
-  const ordinaryRate = estimateOrdinaryTaxRate(taxableIncome, filingStatus);
-  
-  const qualifiedDividendTax = qualifiedDividends * qualifiedRate;
-  const ordinaryDividendTax = ordinaryDividends * ordinaryRate;
-  const stateTax = grossDividendIncome * (stateTaxRate / 100);
-  
-  const totalTax = qualifiedDividendTax + ordinaryDividendTax + stateTax;
-  const netDividendIncome = grossDividendIncome - totalTax;
-  const effectiveTaxRate = grossDividendIncome > 0 ? (totalTax / grossDividendIncome) * 100 : 0;
+  const totalTax = qualifiedDividendTax + ordinaryDividendTax + niitTax + stateTax;
+  const netDividendIncome = gross - totalTax;
+  const effectiveTaxRate = gross > 0 ? (totalTax / gross) * 100 : 0;
   
   return {
-    grossDividendIncome,
+    grossDividendIncome: gross,
     qualifiedDividends,
     ordinaryDividends,
     qualifiedDividendTax,
     ordinaryDividendTax,
+    niitTax,
     stateTax,
     totalTax,
     netDividendIncome,
@@ -444,6 +489,35 @@ export function assessDividendStability(
 }
 
 /**
+ * Annualized internal rate of return for dated cash flows (bisection).
+ * Returns a decimal (0.07 = 7%); 0 when it cannot be determined.
+ */
+function calculateAnnualizedIRR(cashFlows: Array<{ t: number; amount: number }>): number {
+  // No IRR exists unless money goes both in and out (e.g. $0 invested)
+  const hasOutflow = cashFlows.some((cf) => cf.amount < 0);
+  const hasInflow = cashFlows.some((cf) => cf.amount > 0);
+  if (!hasOutflow || !hasInflow || cashFlows.some((cf) => !Number.isFinite(cf.amount))) return 0;
+  const npv = (rate: number) => cashFlows.reduce((sum, cf) => sum + cf.amount / Math.pow(1 + rate, cf.t), 0);
+  let lo = -0.99;
+  let hi = 10;
+  let fLo = npv(lo);
+  const fHi = npv(hi);
+  if (!isFinite(fLo) || !isFinite(fHi) || fLo * fHi > 0) return 0;
+  for (let i = 0; i < 200; i++) {
+    const mid = (lo + hi) / 2;
+    const fMid = npv(mid);
+    if (Math.abs(fMid) < 1e-7) return mid;
+    if (fLo * fMid < 0) {
+      hi = mid;
+    } else {
+      lo = mid;
+      fLo = fMid;
+    }
+  }
+  return (lo + hi) / 2;
+}
+
+/**
  * Calculate comprehensive dividend income projections
  * 
  * Main calculation function that projects dividend income with optional:
@@ -472,6 +546,7 @@ export function calculateDividendIncome(
     taxFilingStatus,
     qualifiedDividendPercentage = 100,
     stateTaxRate = 0,
+    taxableIncome = 75000,
   } = inputs;
 
   // Validate inputs
@@ -503,6 +578,9 @@ export function calculateDividendIncome(
   };
 
   const projections: YearlyDividendProjection[] = [];
+  // Investor cash flows for the money-weighted (IRR) annualized return:
+  // negative = money put in, positive = money received. Time in years.
+  const cashFlows: Array<{ t: number; amount: number }> = [{ t: 0, amount: -initialInvestment }];
   
   // Year-by-year projection
   for (let year = 1; year <= years; year++) {
@@ -519,7 +597,12 @@ export function calculateDividendIncome(
     
     // Process each dividend payment period
     for (let period = 0; period < paymentsPerYear; period++) {
-      // Calculate dividend payment
+      const t = year - 1 + (period + 1) / paymentsPerYear;
+
+      // Apply price appreciation over this period (proportionally across the year)
+      currentSharePrice *= Math.pow(1 + priceGrowthDecimal, 1 / paymentsPerYear);
+
+      // Dividend is paid at the end of the period on shares held during it
       const dividendPayment = currentShares * dividendPerPayment;
       yearlyDividends += dividendPayment;
       
@@ -528,6 +611,8 @@ export function calculateDividendIncome(
         const newSharesFromDRIP = dividendPayment / currentSharePrice;
         currentShares += newSharesFromDRIP;
         sharesFromDRIP += newSharesFromDRIP;
+      } else if (dividendPayment > 0) {
+        cashFlows.push({ t, amount: dividendPayment });
       }
       
       // Add contributions (distributed across payment periods)
@@ -536,10 +621,8 @@ export function calculateDividendIncome(
         const newSharesFromContribution = periodContribution / currentSharePrice;
         currentShares += newSharesFromContribution;
         sharesFromContributions += newSharesFromContribution;
+        cashFlows.push({ t, amount: -periodContribution });
       }
-      
-      // Apply price appreciation (proportionally across the year)
-      currentSharePrice *= Math.pow(1 + priceGrowthDecimal, 1 / paymentsPerYear);
     }
     
     cumulativeDividends += yearlyDividends;
@@ -567,11 +650,10 @@ export function calculateDividendIncome(
   const finalMonthlyDividendIncome = finalAnnualDividendIncome / 12;
   const totalReturn = finalPortfolioValue + (reinvestDividends ? 0 : cumulativeDividends) - cumulativeContributions;
   
-  // Calculate annualized return
-  const totalValue = finalPortfolioValue + (reinvestDividends ? 0 : cumulativeDividends);
-  const annualizedReturn = years > 0 
-    ? (Math.pow(totalValue / cumulativeContributions, 1 / years) - 1) * 100 
-    : 0;
+  // Annualized return: money-weighted (IRR) over the actual cash-flow dates,
+  // so later contributions aren't treated as if invested on day one.
+  cashFlows.push({ t: years, amount: finalPortfolioValue });
+  const annualizedReturn = calculateAnnualizedIRR(cashFlows) * 100;
   
   // Income growth percentage
   const incomeGrowthPercentage = currentYield.annualDividendIncome > 0
@@ -593,12 +675,12 @@ export function calculateDividendIncome(
   // Tax breakdown (if tax info provided)
   let taxBreakdown: DividendTaxBreakdown | null = null;
   if (taxFilingStatus) {
-    // Assume taxable income around $75,000 for demonstration
-    const estimatedTaxableIncome = 75000;
+    // Tax on the final annual dividend run-rate, stacked on the caller's
+    // other taxable income (defaults to $75,000 when not supplied)
     taxBreakdown = calculateDividendTaxBreakdown(
       finalAnnualDividendIncome,
       qualifiedDividendPercentage,
-      estimatedTaxableIncome,
+      taxableIncome,
       taxFilingStatus,
       stateTaxRate
     );

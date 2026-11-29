@@ -462,9 +462,10 @@ function generateMilestones(
     
     let weeksToReach: number | undefined;
     if (!achieved && monthlySavings && monthlySavings > 0) {
-      const remaining = amount - currentSavings;
-      const monthsToReach = remaining / monthlySavings;
-      weeksToReach = Math.ceil(monthsToReach * 4.33);
+      // Same HYSA-interest model as the savings plan, so milestones,
+      // scenarios and monthsToGoal agree
+      const monthsToReach = timeToEmergencyFund(amount, currentSavings, monthlySavings);
+      weeksToReach = isFinite(monthsToReach) ? Math.ceil((monthsToReach * 52) / 12) : undefined;
     }
     
     milestones.push({
@@ -511,7 +512,8 @@ function generateScenarios(
       weeklySavingsRequired = remaining / 52;
       
       if (monthlySavings && monthlySavings > 0) {
-        monthsToReach = Math.ceil(remaining / monthlySavings);
+        // Includes HYSA interest, consistent with monthsToGoal
+        monthsToReach = timeToEmergencyFund(targetAmount, currentSavings, monthlySavings);
       }
     } else {
       monthsToReach = 0;
@@ -559,8 +561,8 @@ function generateSavingsPlan(
   const monthlyRate = hysaRate / 100 / 12;
   let month = 0;
   
-  // Limit to 5 years max
-  while (balance < targetAmount && month < 60) {
+  // Limit to 50 years (same cap as timeToEmergencyFund)
+  while (balance < targetAmount && month < 600) {
     month++;
     const startBalance = balance;
     
@@ -737,7 +739,9 @@ export function calculateEmergencyFund(inputs: EmergencyFundInputs): EmergencyFu
       monthlySavingsCapacity,
       monthlyExpenses
     );
-    monthsToGoal = savingsPlan.length;
+    const lastMonth = savingsPlan[savingsPlan.length - 1];
+    // Only report a time to goal when the plan actually reaches it
+    monthsToGoal = lastMonth && lastMonth.balance >= recommendedTarget ? savingsPlan.length : undefined;
   }
   
   // Savings needed to reach goal in 12 months
@@ -754,6 +758,9 @@ export function calculateEmergencyFund(inputs: EmergencyFundInputs): EmergencyFu
   );
   
   const warnings = generateWarnings(currentCoverage, percentComplete, monthsToGoal);
+  if (savingsPlan && monthsToGoal === undefined) {
+    warnings.push('At current savings rate, you will not reach your goal within 50 years. Increase contributions or lower the target.');
+  }
   
   return {
     monthlyExpenses,
@@ -815,7 +822,8 @@ export function timeToEmergencyFund(
     months++;
   }
   
-  return months >= 600 ? Infinity : months;
+  // Reached exactly at the cap still counts, matching the savings plan
+  return balance >= targetAmount ? months : Infinity;
 }
 
 /**

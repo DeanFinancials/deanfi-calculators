@@ -64,6 +64,20 @@ export interface RothConversionInputs {
   
   /** Account type being converted (optional, for display purposes) */
   accountType?: ConvertibleAccountType;
+
+  /**
+   * Pay the conversion tax from outside (taxable) savings instead of
+   * withholding it from the converted amount. Default false.
+   * When true, the full conversion lands in the Roth and the no-conversion
+   * scenario keeps the tax money invested in a taxable account.
+   */
+  payTaxFromOutsideFunds?: boolean;
+
+  /**
+   * Share of the taxable account's annual return lost to taxes (percentage),
+   * used for the outside-funds comparison. Default 15.
+   */
+  outsideFundsTaxDrag?: number;
 }
 
 /** Federal tax bracket information */
@@ -84,13 +98,13 @@ export interface TaxImpact {
   stateTax: number;
   /** Total tax on conversion */
   totalTax: number;
-  /** Marginal tax rate applied to conversion */
+  /** Combined marginal rate (federal bracket of the last converted dollar + state rate) */
   marginalRate: number;
   /** Effective tax rate on conversion */
   effectiveRate: number;
   /** Tax bracket before conversion */
   bracketBefore: number;
-  /** Tax bracket after conversion */
+  /** Federal bracket of the last converted dollar */
   bracketAfter: number;
   /** Whether conversion pushes into higher bracket */
   pushesIntoBiggerBracket: boolean;
@@ -177,6 +191,16 @@ export interface RothConversionResult {
     partialConversion: { valueAtRetirement: number; afterTaxAtRetirement: number };
   };
   
+  /**
+   * 10% early-withdrawal penalty on the amount withheld from the conversion
+   * for the tax and the penalty itself (only when the tax is paid from the
+   * IRA and the owner is under 59½)
+   */
+  earlyWithdrawalPenalty: number;
+
+  /** Federal tax year whose brackets were used */
+  taxYear: TaxYear;
+
   /** Important notes and warnings */
   warnings: string[];
   
@@ -185,8 +209,14 @@ export interface RothConversionResult {
 }
 
 // =============================================================================
-// Constants - 2024 Federal Tax Brackets
+// Constants - Federal Tax Brackets
 // =============================================================================
+
+/** Tax years with bracket tables available */
+export type TaxYear = 2024 | 2025 | 2026;
+
+/** Tax year used by default (current filing year) */
+export const DEFAULT_ROTH_TAX_YEAR: TaxYear = 2026;
 
 /** 2024 Federal Tax Brackets by filing status */
 export const FEDERAL_TAX_BRACKETS_2024: Record<RothFilingStatus, TaxBracket[]> = {
@@ -268,6 +298,71 @@ export const FEDERAL_TAX_BRACKETS_2025: Record<RothFilingStatus, TaxBracket[]> =
   ],
 };
 
+/** 2026 Federal Tax Brackets (IRS Rev. Proc. 2025-32) */
+export const FEDERAL_TAX_BRACKETS_2026: Record<RothFilingStatus, TaxBracket[]> = {
+  single: [
+    { min: 0, max: 12400, rate: 10 },
+    { min: 12400, max: 50400, rate: 12 },
+    { min: 50400, max: 105700, rate: 22 },
+    { min: 105700, max: 201775, rate: 24 },
+    { min: 201775, max: 256225, rate: 32 },
+    { min: 256225, max: 640600, rate: 35 },
+    { min: 640600, max: Infinity, rate: 37 },
+  ],
+  married_joint: [
+    { min: 0, max: 24800, rate: 10 },
+    { min: 24800, max: 100800, rate: 12 },
+    { min: 100800, max: 211400, rate: 22 },
+    { min: 211400, max: 403550, rate: 24 },
+    { min: 403550, max: 512450, rate: 32 },
+    { min: 512450, max: 768700, rate: 35 },
+    { min: 768700, max: Infinity, rate: 37 },
+  ],
+  married_separate: [
+    { min: 0, max: 12400, rate: 10 },
+    { min: 12400, max: 50400, rate: 12 },
+    { min: 50400, max: 105700, rate: 22 },
+    { min: 105700, max: 201775, rate: 24 },
+    { min: 201775, max: 256225, rate: 32 },
+    { min: 256225, max: 384350, rate: 35 },
+    { min: 384350, max: Infinity, rate: 37 },
+  ],
+  head_of_household: [
+    { min: 0, max: 17700, rate: 10 },
+    { min: 17700, max: 67450, rate: 12 },
+    { min: 67450, max: 105700, rate: 22 },
+    { min: 105700, max: 201750, rate: 24 },
+    { min: 201750, max: 256200, rate: 32 },
+    { min: 256200, max: 640600, rate: 35 },
+    { min: 640600, max: Infinity, rate: 37 },
+  ],
+};
+
+/** Standard deductions for 2026 (IRS Rev. Proc. 2025-32) */
+export const STANDARD_DEDUCTIONS_2026: Record<RothFilingStatus, number> = {
+  single: 16100,
+  married_joint: 32200,
+  married_separate: 16100,
+  head_of_household: 24150,
+};
+
+/**
+ * 2026 Medicare IRMAA first-tier MAGI thresholds. Premiums for a year are
+ * based on MAGI from two years earlier (SSA POMS HI 01101.020).
+ */
+export const IRMAA_THRESHOLDS_2026: Record<RothFilingStatus, number> = {
+  single: 109000,
+  married_joint: 218000,
+  married_separate: 109000,
+  head_of_household: 109000,
+};
+
+function getBrackets(filingStatus: RothFilingStatus, year: TaxYear): TaxBracket[] {
+  if (year === 2024) return FEDERAL_TAX_BRACKETS_2024[filingStatus];
+  if (year === 2025) return FEDERAL_TAX_BRACKETS_2025[filingStatus];
+  return FEDERAL_TAX_BRACKETS_2026[filingStatus];
+}
+
 /** Standard deductions for 2024 */
 export const STANDARD_DEDUCTIONS_2024: Record<RothFilingStatus, number> = {
   single: 14600,
@@ -286,11 +381,9 @@ export const STANDARD_DEDUCTIONS_2024: Record<RothFilingStatus, number> = {
 export function getTaxBracket(
   income: number,
   filingStatus: RothFilingStatus,
-  year: 2024 | 2025 = 2024
+  year: TaxYear = DEFAULT_ROTH_TAX_YEAR
 ): TaxBracket {
-  const brackets = year === 2024 
-    ? FEDERAL_TAX_BRACKETS_2024[filingStatus]
-    : FEDERAL_TAX_BRACKETS_2025[filingStatus];
+  const brackets = getBrackets(filingStatus, year);
   
   for (const bracket of brackets) {
     if (income >= bracket.min && income < bracket.max) {
@@ -307,13 +400,11 @@ export function getTaxBracket(
 export function calculateFederalTax(
   taxableIncome: number,
   filingStatus: RothFilingStatus,
-  year: 2024 | 2025 = 2024
+  year: TaxYear = DEFAULT_ROTH_TAX_YEAR
 ): number {
   if (taxableIncome <= 0) return 0;
   
-  const brackets = year === 2024 
-    ? FEDERAL_TAX_BRACKETS_2024[filingStatus]
-    : FEDERAL_TAX_BRACKETS_2025[filingStatus];
+  const brackets = getBrackets(filingStatus, year);
   
   let totalTax = 0;
   let remainingIncome = taxableIncome;
@@ -340,7 +431,7 @@ export function getMarginalRate(
   currentIncome: number,
   additionalIncome: number,
   filingStatus: RothFilingStatus,
-  year: 2024 | 2025 = 2024
+  year: TaxYear = DEFAULT_ROTH_TAX_YEAR
 ): number {
   const taxBefore = calculateFederalTax(currentIncome, filingStatus, year);
   const taxAfter = calculateFederalTax(currentIncome + additionalIncome, filingStatus, year);
@@ -357,7 +448,7 @@ export function getMarginalRate(
 export function getRoomInCurrentBracket(
   currentIncome: number,
   filingStatus: RothFilingStatus,
-  year: 2024 | 2025 = 2024
+  year: TaxYear = DEFAULT_ROTH_TAX_YEAR
 ): number {
   const bracket = getTaxBracket(currentIncome, filingStatus, year);
   return Math.max(0, bracket.max - currentIncome);
@@ -386,12 +477,16 @@ export function calculateTaxImpact(
   conversionAmount: number,
   filingStatus: RothFilingStatus,
   stateTaxRate: number = 0,
-  year: 2024 | 2025 = 2024
+  year: TaxYear = DEFAULT_ROTH_TAX_YEAR
 ): TaxImpact {
   // Get bracket info before and after
   const bracketBefore = getTaxBracket(currentIncome, filingStatus, year);
   const incomeAfter = currentIncome + conversionAmount;
-  const bracketAfter = getTaxBracket(incomeAfter, filingStatus, year);
+  // Bracket of the last converted dollar (a conversion that exactly fills a
+  // bracket does not "push into" the next one)
+  const bracketAfter = conversionAmount > 0
+    ? getTaxBracket(Math.max(0, incomeAfter - 0.01), filingStatus, year)
+    : bracketBefore;
   
   // Calculate federal tax difference
   const taxBefore = calculateFederalTax(currentIncome, filingStatus, year);
@@ -409,8 +504,8 @@ export function calculateTaxImpact(
     ? Math.round((totalTax / conversionAmount) * 10000) / 100 
     : 0;
   
-  // Marginal rate
-  const marginalRate = getMarginalRate(currentIncome, conversionAmount, filingStatus, year);
+  // Marginal rate: rate on the last converted dollar, federal + state
+  const marginalRate = conversionAmount > 0 ? bracketAfter.rate + stateTaxRate : 0;
   
   // Calculate amounts in each bracket
   const roomInCurrentBracket = getRoomInCurrentBracket(currentIncome, filingStatus, year);
@@ -432,7 +527,42 @@ export function calculateTaxImpact(
 }
 
 /**
+ * Combined (federal bracket + state) tax rate expected on traditional
+ * withdrawals in retirement, as a decimal.
+ */
+function getRetirementTaxRate(inputs: RothConversionInputs): number {
+  const bracket = getTaxBracket(inputs.retirementTaxableIncome, inputs.filingStatus);
+  return (bracket.rate + (inputs.stateTaxRate || 0)) / 100;
+}
+
+/**
+ * 10% early-distribution penalty on tax withheld from a conversion when the
+ * owner is under 59½ and the tax is not paid from outside funds
+ * (IRS Pub. 590-B: amounts withheld are distributions, not conversions).
+ * Grossed up because the penalty is also withheld from the IRA:
+ * withheld W = tax + 0.10 * W, so penalty = 0.10 * W = tax / 9.
+ * Ages are whole numbers, so age 59 counts as under 59 1/2.
+ */
+function getWithholdingPenalty(inputs: RothConversionInputs, totalTax: number): number {
+  if (inputs.payTaxFromOutsideFunds || inputs.currentAge >= 59.5) return 0;
+  return Math.round(totalTax / 9);
+}
+
+/** Annual growth rate (percentage) of a taxable side account after tax drag */
+function getTaxableGrowthRate(inputs: RothConversionInputs): number {
+  const drag = inputs.outsideFundsTaxDrag ?? 15;
+  return inputs.expectedReturnRate * (1 - drag / 100);
+}
+
+/**
  * Generate year-by-year projections comparing conversion vs no conversion
+ *
+ * Both scenarios hold the same traditional remainder and existing Roth
+ * balance, so cumulativeTaxSavings isolates the converted dollars:
+ * - Tax paid from the IRA: Roth gets conversion − tax (− penalty if under 59½).
+ * - Tax paid from outside funds: Roth gets the full conversion; without the
+ *   conversion, the tax money stays invested in a taxable account (growing at
+ *   the expected return less tax drag). This is where a break-even arises.
  */
 export function generateProjections(
   inputs: RothConversionInputs,
@@ -442,45 +572,41 @@ export function generateProjections(
     currentAge,
     traditionalBalance,
     conversionAmount,
-    retirementTaxableIncome,
-    filingStatus,
     expectedReturnRate,
     currentRothBalance = 0,
+    payTaxFromOutsideFunds = false,
   } = inputs;
   
   const projections: YearlyProjection[] = [];
-  const yearsToProject = Math.min(40, 90 - currentAge); // Project to age 90 max
+  const yearsToProject = Math.max(1, Math.min(40, 90 - currentAge)); // Project to age 90 max
   
-  // No conversion scenario: all stays in traditional
-  // Conversion scenario: conversionAmount goes to Roth, rest stays traditional
-  
+  const retirementTaxRate = getRetirementTaxRate(inputs);
+  const penalty = getWithholdingPenalty(inputs, taxImpact.totalTax);
   const tradRemainingAfterConversion = traditionalBalance - conversionAmount;
-  const rothAfterConversion = currentRothBalance + (conversionAmount - taxImpact.totalTax);
+  const rothAfterConversion = payTaxFromOutsideFunds
+    ? currentRothBalance + conversionAmount
+    : currentRothBalance + conversionAmount - taxImpact.totalTax - penalty;
+  const sideFundNoConversion = payTaxFromOutsideFunds ? taxImpact.totalTax : 0;
+  const taxableGrowthRate = getTaxableGrowthRate(inputs);
   
   for (let year = 0; year <= yearsToProject; year++) {
     const age = currentAge + year;
     
     // No conversion: traditional grows, taxed at retirement rate
     const traditionalNoConversion = calculateFutureValue(traditionalBalance, expectedReturnRate, year);
-    
-    // Get estimated tax rate in retirement (using retirement income)
-    const retirementBracket = getTaxBracket(retirementTaxableIncome, filingStatus);
-    const retirementTaxRate = retirementBracket.rate / 100;
-    
-    // Traditional after-tax value (estimate)
     const traditionalAfterTax = traditionalNoConversion * (1 - retirementTaxRate);
+    const existingRoth = calculateFutureValue(currentRothBalance, expectedReturnRate, year);
+    const sideFund = calculateFutureValue(sideFundNoConversion, taxableGrowthRate, year);
+    const totalAfterTaxNoConversion = traditionalAfterTax + existingRoth + sideFund;
     
-    // With conversion: traditional portion grows + Roth portion grows tax-free
+    // With conversion: traditional remainder grows + Roth grows tax-free
     const tradAfterConversionGrowth = calculateFutureValue(tradRemainingAfterConversion, expectedReturnRate, year);
-    const rothGrowth = calculateFutureValue(rothAfterConversion, expectedReturnRate, year);
-    const rothBalance = rothGrowth; // Roth is tax-free
-    
-    // Total after-tax with conversion
+    const rothBalance = calculateFutureValue(rothAfterConversion, expectedReturnRate, year);
     const totalAfterTaxWithConversion = 
       (tradAfterConversionGrowth * (1 - retirementTaxRate)) + rothBalance;
     
     // Cumulative benefit (positive = conversion better)
-    const cumulativeTaxSavings = totalAfterTaxWithConversion - traditionalAfterTax;
+    const cumulativeTaxSavings = totalAfterTaxWithConversion - totalAfterTaxNoConversion;
     
     projections.push({
       year,
@@ -600,9 +726,11 @@ export function calculateOptimalConversion(
 /**
  * Main function: Calculate comprehensive Roth conversion analysis
  */
-export function calculateRothConversion(inputs: RothConversionInputs): RothConversionResult {
-  // Validate inputs
+export function calculateRothConversion(rawInputs: RothConversionInputs): RothConversionResult {
+  // Validate inputs (copy so the caller's object is not mutated)
+  const inputs: RothConversionInputs = { ...rawInputs };
   const warnings: string[] = [];
+  const outside = inputs.payTaxFromOutsideFunds === true;
   
   if (inputs.currentAge >= inputs.retirementAge) {
     warnings.push('Current age is at or past retirement age. Results show immediate impact.');
@@ -614,7 +742,10 @@ export function calculateRothConversion(inputs: RothConversionInputs): RothConve
   }
   
   if (inputs.currentAge < 59.5) {
-    warnings.push('5-year rule: Converted amounts may be subject to 10% early withdrawal penalty if withdrawn within 5 years or before age 59½.');
+    warnings.push('5-year rule: each conversion has its own 5-year clock. Withdrawing converted amounts within 5 years while under age 59½ triggers the 10% penalty (IRS Pub. 590-B).');
+    if (!outside) {
+      warnings.push('Paying the tax from the converted amount while under 59½: the withheld portion is an early distribution subject to the 10% penalty. Paying from outside funds avoids this.');
+    }
   }
   
   // Calculate tax impact
@@ -624,6 +755,18 @@ export function calculateRothConversion(inputs: RothConversionInputs): RothConve
     inputs.filingStatus,
     inputs.stateTaxRate || 0
   );
+  const earlyWithdrawalPenalty = getWithholdingPenalty(inputs, taxImpact.totalTax);
+
+  if (inputs.currentAge >= 63) {
+    const irmaaThreshold = IRMAA_THRESHOLDS_2026[inputs.filingStatus];
+    // Rough MAGI estimate: taxable income + conversion + the standard deduction
+    // added back (itemized deductions, tax-exempt interest etc. are ignored)
+    const estimatedMagi =
+      inputs.currentTaxableIncome + inputs.conversionAmount + STANDARD_DEDUCTIONS_2026[inputs.filingStatus];
+    if (estimatedMagi > irmaaThreshold) {
+      warnings.push(`IRMAA: conversion income counts toward the MAGI that sets Medicare Part B/D premiums two years later. Your estimated MAGI of about $${Math.round(estimatedMagi).toLocaleString()} (taxable income + conversion + standard deduction) is above the $${irmaaThreshold.toLocaleString()} 2026 threshold, which triggers surcharges.`);
+    }
+  }
   
   // Generate projections
   const projections = generateProjections(inputs, taxImpact);
@@ -635,13 +778,22 @@ export function calculateRothConversion(inputs: RothConversionInputs): RothConve
   const optimal = calculateOptimalConversion(inputs);
   
   // Calculate scenarios
-  const yearsToRetirement = inputs.retirementAge - inputs.currentAge;
-  const retirementBracket = getTaxBracket(inputs.retirementTaxableIncome, inputs.filingStatus);
-  const retirementTaxRate = retirementBracket.rate / 100;
+  const yearsToRetirement = Math.max(0, inputs.retirementAge - inputs.currentAge);
+  const retirementTaxRate = getRetirementTaxRate(inputs);
+  const currentRoth = inputs.currentRothBalance || 0;
+  const taxableGrowthRate = getTaxableGrowthRate(inputs);
+  // Value at retirement of the tax money had it stayed in a taxable account
+  // (the opportunity cost of paying the tax from outside funds)
+  const outsideTaxCost = (tax: number) =>
+    outside ? calculateFutureValue(tax, taxableGrowthRate, yearsToRetirement) : 0;
+  const amountToRoth = (conversion: number, tax: number) =>
+    outside ? conversion : conversion - tax - getWithholdingPenalty(inputs, tax);
   
   // No conversion scenario
-  const noConversionValue = calculateFutureValue(inputs.traditionalBalance, inputs.expectedReturnRate, yearsToRetirement);
-  const noConversionAfterTax = noConversionValue * (1 - retirementTaxRate);
+  const noConversionTrad = calculateFutureValue(inputs.traditionalBalance, inputs.expectedReturnRate, yearsToRetirement);
+  const existingRothValue = calculateFutureValue(currentRoth, inputs.expectedReturnRate, yearsToRetirement);
+  const noConversionValue = noConversionTrad + existingRothValue;
+  const noConversionAfterTax = noConversionTrad * (1 - retirementTaxRate) + existingRothValue;
   
   // Full conversion scenario  
   const fullConversionTax = calculateTaxImpact(
@@ -651,14 +803,14 @@ export function calculateRothConversion(inputs: RothConversionInputs): RothConve
     inputs.stateTaxRate || 0
   );
   const fullConversionRothValue = calculateFutureValue(
-    inputs.traditionalBalance - fullConversionTax.totalTax + (inputs.currentRothBalance || 0),
+    amountToRoth(inputs.traditionalBalance, fullConversionTax.totalTax) + currentRoth,
     inputs.expectedReturnRate,
     yearsToRetirement
   );
   
   // Partial conversion scenario
   const partialConversionRothValue = calculateFutureValue(
-    inputs.conversionAmount - taxImpact.totalTax + (inputs.currentRothBalance || 0),
+    amountToRoth(inputs.conversionAmount, taxImpact.totalTax) + currentRoth,
     inputs.expectedReturnRate,
     yearsToRetirement
   );
@@ -692,13 +844,16 @@ export function calculateRothConversion(inputs: RothConversionInputs): RothConve
       },
       fullConversion: {
         valueAtRetirement: Math.round(fullConversionRothValue),
-        afterTaxAtRetirement: Math.round(fullConversionRothValue), // Roth is tax-free
+        // Roth is tax-free; subtract the outside tax money's lost growth
+        afterTaxAtRetirement: Math.round(fullConversionRothValue - outsideTaxCost(fullConversionTax.totalTax)),
       },
       partialConversion: {
         valueAtRetirement: Math.round(partialConversionRothValue + partialTradValue),
-        afterTaxAtRetirement: Math.round(partialConversionRothValue + partialTradAfterTax),
+        afterTaxAtRetirement: Math.round(partialConversionRothValue + partialTradAfterTax - outsideTaxCost(taxImpact.totalTax)),
       },
     },
+    earlyWithdrawalPenalty,
+    taxYear: DEFAULT_ROTH_TAX_YEAR,
     warnings,
     recommendation,
   };

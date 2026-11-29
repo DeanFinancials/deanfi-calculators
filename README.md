@@ -1476,10 +1476,10 @@ console.log(payment);                            // Monthly P&I payment
 - Chart-ready data structures for visualization
 
 #### 20. Paycheck Calculator
-Calculate take-home pay after federal taxes, state taxes, FICA, and deductions. Features 2024/2025 tax brackets, all 50 US states, pre-tax and post-tax deductions, and state-by-state comparison.
+Calculate take-home pay after federal income tax, state income tax, FICA, and deductions. Federal tables for 2024, 2025 and 2026 (default), state income tax for all 50 states plus DC from each state's 2026 brackets, standard deduction and personal exemption, pre-tax and post-tax deductions, and state-by-state comparison.
 
 ```typescript
-import { 
+import {
   calculatePaycheck,
   quickPaycheckEstimate,
   hourlyToAnnual,
@@ -1487,194 +1487,73 @@ import {
   comparePaychecks,
   compareStates,
   getTaxBracketInfo,
+  calculateStateIncomeTax2026,
   type PaycheckInputs,
   type PaycheckResult,
-  type PayType,
-  type PayFrequency,
-  type FilingStatus,
-  type USState,
-  type PreTaxDeductions,
-  type PostTaxDeductions,
-  FEDERAL_TAX_BRACKETS_2024,
-  FEDERAL_TAX_BRACKETS_2025,
-  STANDARD_DEDUCTIONS,
-  STATE_TAX_INFO
+  type TaxYear,
+  FEDERAL_TAX_BRACKETS_2026,
+  STANDARD_DEDUCTIONS_2026,
+  FICA_2026,
+  STATE_TAX_INFO,
+  STATE_INCOME_TAX_RULES_2026,
 } from '@deanfinancials/calculators';
 
-// Full paycheck calculation
 const result = calculatePaycheck({
-  payType: 'salary',
-  grossPay: 75000,                        // Annual salary
-  payFrequency: 'biweekly',               // Pay period
-  filingStatus: 'single',                 // Tax filing status
-  state: 'CA',                            // State for state tax
-  taxYear: 2024,                          // 2024 or 2025
-  federalAllowances: 1,                   // W-4 allowances (optional)
-  preTaxDeductions: {                     // Pre-tax deductions (optional)
-    retirement401k: 500,                  // Per paycheck
-    healthInsurance: 200,
-    hsaContribution: 100,
-    fsaContribution: 50,
-    dentalVision: 25,
-    commuter: 50,
-    other: 0
+  payType: 'salary',                      // 'salary' | 'hourly'
+  annualSalary: 75000,
+  payFrequency: 'bi-weekly',              // 'weekly' | 'bi-weekly' | 'semi-monthly' | 'monthly'
+  filingStatus: 'single',                 // 'single' | 'married_jointly' | 'married_separately' | 'head_of_household'
+  state: 'CA',
+  taxYear: 2026,                          // federal tables: 2024, 2025 or 2026 (default 2026)
+  preTaxDeductions: {                     // per paycheck
+    traditional401k: 200,
+    healthInsurance: 150,
+    hsa: 50,
   },
-  postTaxDeductions: {                    // Post-tax deductions (optional)
-    rothContribution: 100,
-    lifeInsurance: 25,
-    disabilityInsurance: 15,
-    unionDues: 0,
-    garnishments: 0,
-    charitableContributions: 50,
-    other: 0
-  },
-  ytdGrossIncome: 25000                   // Year-to-date (for SS cap, optional)
+  postTaxDeductions: { roth401k: 100 },   // per paycheck
+  ytdGrossIncome: 0,                      // uses up the SS wage base and state payroll caps
 });
 
-// Gross and net pay
-console.log(result.grossPayPerPeriod);         // $2,884.62 (biweekly)
-console.log(result.netPayPerPeriod);           // $1,862.34 (take-home)
-console.log(result.annualGrossPay);            // $75,000
-console.log(result.annualNetPay);              // $48,420.84
-console.log(result.effectiveTaxRate);          // 22.1%
-console.log(result.marginalFederalRate);       // 22%
+result.netPay;               // take-home per paycheck
+result.annualNet;            // take-home per year
+result.federalTax;           // { name, amount, rate, annualAmount }
+result.stateTax;             // same shape; 2026 state brackets after state deductions
+result.socialSecurityTax;    // 6.2% up to the wage base for taxYear ($184,500 in 2026)
+result.medicareTax;          // 1.45%
+result.additionalMedicareTax;// 0.9% withheld on wages over $200k (employer rule, any filing status)
+result.additionalMedicareLiability; // annual liability: $200k single/HoH, $250k MFJ, $125k MFS thresholds
+result.statePayrollContributions;   // mandatory state employee contributions (SDI/TDI, paid leave, WA Cares, ...)
+result.statePayrollContributionItems; // per program: { id, name, rate, annualAmount }
+result.warnings;             // e.g. pre-tax deductions larger than gross pay
+result.taxableIncome;        // federal taxable income
+result.stateTaxableIncome;   // estimated state taxable income
+result.stateTaxDataYear;     // oldest year among the state's figures (2026 unless some 2026 figures were not published)
+result.marginalFederalRate;
+result.marginalStateRate;
+result.taxYear;
 
-// Tax breakdown
-console.log(result.taxes.federal);             // Federal income tax
-console.log(result.taxes.state);               // State income tax
-console.log(result.taxes.socialSecurity);      // Social Security (6.2%)
-console.log(result.taxes.medicare);            // Medicare (1.45%)
-console.log(result.taxes.additionalMedicare);  // Additional Medicare (0.9% over threshold)
-console.log(result.taxes.totalFICA);           // Total FICA
-console.log(result.taxes.totalTaxes);          // All taxes combined
+// Federal bracket for the same taxable income and year
+getTaxBracketInfo(result.taxableIncome, 'single', result.taxYear);
 
-// Deduction breakdown
-console.log(result.deductions.preTax);         // Pre-tax deductions total
-console.log(result.deductions.postTax);        // Post-tax deductions total
-console.log(result.deductions.total);          // All deductions
+// State tax on its own (annual wages, annual pre-tax amounts)
+calculateStateIncomeTax2026('NY', 'married_jointly', 120000, { traditional401k: 10000 });
 
-// Annual projections
-console.log(result.annualTaxes.federal);       // Federal taxes per year
-console.log(result.annualTaxes.state);         // State taxes per year
-console.log(result.annualTaxes.fica);          // FICA taxes per year
-console.log(result.annualDeductions);          // Annual deductions
-console.log(result.taxableIncome);             // Taxable income after deductions
-
-// Tax bracket info
-console.log(result.federalBracket);            // Current federal bracket
-console.log(result.stateBracketInfo);          // State tax info
-
-// State-specific info
-console.log(result.stateInfo.name);            // "California"
-console.log(result.stateInfo.hasIncomeTax);    // true
-console.log(result.stateInfo.maxRate);         // 13.3%
-console.log(result.stateInfo.brackets);        // State tax brackets
-
-// Year-to-date tracking
-console.log(result.ytdGross);                  // YTD gross income
-console.log(result.ytdNet);                    // YTD net income
-console.log(result.ytdTaxes);                  // YTD taxes paid
-console.log(result.socialSecurityCapped);      // Whether SS is capped
-
-// Hourly calculation
-const hourlyResult = calculatePaycheck({
-  payType: 'hourly',
-  hourlyRate: 35,
-  hoursPerWeek: 40,
-  payFrequency: 'weekly',
-  filingStatus: 'married',
-  state: 'TX'
-});
-
-// Quick estimate (simplified)
-const quickEstimate = quickPaycheckEstimate(75000, 'single', 'CA');
-console.log(quickEstimate.estimatedNetAnnual);   // ~$55,000
-console.log(quickEstimate.estimatedNetMonthly);  // ~$4,580
-
-// Convert between hourly and salary
-const annual = hourlyToAnnual(35, 40);          // $72,800 (35/hr * 40hrs * 52weeks)
-const hourly = annualToHourly(75000, 40);       // $36.06/hr
-
-// Compare scenarios (e.g., before/after raise)
-const comparison = comparePaychecks(
-  { payType: 'salary', grossPay: 75000, payFrequency: 'biweekly', filingStatus: 'single', state: 'CA' },
-  { payType: 'salary', grossPay: 85000, payFrequency: 'biweekly', filingStatus: 'single', state: 'CA' }
-);
-console.log(comparison.grossDifference);        // $10,000 annual
-console.log(comparison.netDifference);          // ~$6,800 (after taxes)
-console.log(comparison.perPaycheckDifference);  // ~$262 per paycheck
-console.log(comparison.effectiveTaxOnRaise);    // ~32% (marginal tax on raise)
-
-// Compare states (for relocation decisions)
-const stateComparison = compareStates(
-  75000,
-  'single',
-  ['CA', 'TX', 'FL', 'NY', 'WA']
-);
-console.log(stateComparison);  // Array of results for each state
-// Each: { state, stateName, annualStateTax, annualNetPay, monthlyNetPay, ranking }
-
-// Get tax bracket information
-const bracketInfo = getTaxBracketInfo(75000, 'single', 2024);
-console.log(bracketInfo.currentBracket);        // 22%
-console.log(bracketInfo.incomeInBracket);       // Amount in current bracket
-console.log(bracketInfo.incomeToNextBracket);   // How much until next bracket
-console.log(bracketInfo.nextBracketRate);       // 24%
+quickPaycheckEstimate(75000, 'TX', 'single', 'bi-weekly');
+hourlyToAnnual(35, 40);   // 72,800
+annualToHourly(75000);    // 36.06
+comparePaychecks(inputsA, inputsB);              // { scenario1, scenario2, netPayDifference, ... }
+compareStates(baseInputsWithoutState, ['CA', 'TX', 'NY']); // sorted by net pay
 ```
 
-**Pay Types**: `salary`, `hourly`
+**How state tax is estimated**: state taxable income ≈ wages − pre-tax deductions the state allows − the state's standard deduction and personal exemption; the state's brackets for the filing status are applied, then personal exemption credits. States that differ from federal pre-tax treatment are handled (for example Pennsylvania taxes 401(k)/403(b) deferrals; California and New Jersey tax HSA contributions; New Jersey also taxes 403(b) deferrals and Section 125 salary reductions). Rules are for residents; nonresident and reciprocity rules are not modelled. Not modelled: local and city income taxes (NYC, Yonkers, Maryland counties, Ohio/Pennsylvania municipalities, Indiana counties, etc.), dependents, credits other than personal exemption credits, itemized deductions, and NY/CT tax-benefit recapture. The 2026 state tables and the official source URL for each state are in `src/budget/stateTax2026.ts`; where a state had not published 2026 figures, the latest official year is used and recorded in that rule's `dataYear`.
 
-**Pay Frequencies**: `weekly`, `biweekly`, `semi-monthly`, `monthly`
+**State payroll contributions**: the employee share of mandatory state programs is a separate line — CA SDI, NJ TDI/FLI and worker UI, NY SDI/PFL, WA Paid Leave and WA Cares, MA PFML, OR Paid Leave and statewide transit tax, RI TDI, CT Paid Leave, CO FAMLI, DE Paid Leave, MN Paid Leave, ME PFML, HI TDI, AK and PA employee UI. These follow the work state (the calculator treats the selected state as both work and residence state). Where the employer may pay part, the maximum employee share is used. Each program uses its own wage definition where the state specifies one (e.g. NJ includes Section 125 salary reductions; Oregon's transit tax uses income-tax wages); otherwise Social Security wages are assumed. `ytdGrossIncome` uses up annual caps the same way it does for Social Security. Rates, caps and official sources are in `src/budget/statePayroll2026.ts` (`STATE_PAYROLL_PROGRAMS_2026`, `calculateStatePayrollContributions2026`).
 
-**Filing Statuses**: `single`, `married`, `married-separate`, `head-of-household`
+**FICA**: Social Security 6.2% up to the wage base ($168,600 in 2024, $176,100 in 2025, $184,500 in 2026); Medicare 1.45% with no cap; Additional Medicare 0.9% — withheld on wages over $200,000 regardless of filing status, while the liability threshold is $200,000 (single/HoH), $250,000 (MFJ) or $125,000 (MFS). Traditional 401(k)/403(b) deferrals stay in FICA wages; Section 125 items (health premiums, HSA, FSA) do not.
 
-**Pre-Tax Deductions**:
-- `retirement401k` - 401(k) contributions
-- `healthInsurance` - Health insurance premiums
-- `hsaContribution` - Health Savings Account
-- `fsaContribution` - Flexible Spending Account
-- `dentalVision` - Dental/Vision insurance
-- `commuter` - Commuter benefits
-- `other` - Other pre-tax deductions
+**2026 federal standard deduction**: $16,100 single / MFS, $32,200 MFJ, $24,150 HoH (Rev. Proc. 2025-32).
 
-**Post-Tax Deductions**:
-- `rothContribution` - Roth 401(k)/403(b)
-- `lifeInsurance` - Life insurance premiums
-- `disabilityInsurance` - Disability insurance
-- `unionDues` - Union membership dues
-- `garnishments` - Wage garnishments
-- `charitableContributions` - Payroll giving
-- `other` - Other post-tax deductions
-
-**2024 Federal Tax Brackets**:
-| Bracket | Single | Married Filing Jointly |
-|---------|--------|------------------------|
-| 10% | $0 - $11,600 | $0 - $23,200 |
-| 12% | $11,600 - $47,150 | $23,200 - $94,300 |
-| 22% | $47,150 - $100,525 | $94,300 - $201,050 |
-| 24% | $100,525 - $191,950 | $201,050 - $383,900 |
-| 32% | $191,950 - $243,725 | $383,900 - $487,450 |
-| 35% | $243,725 - $609,350 | $487,450 - $731,200 |
-| 37% | $609,350+ | $731,200+ |
-
-**FICA Rates (2024)**:
-- Social Security: 6.2% (capped at $168,600)
-- Medicare: 1.45% (no cap)
-- Additional Medicare: 0.9% (over $200,000 single / $250,000 married)
-
-**States with No Income Tax**: Alaska, Florida, Nevada, New Hampshire*, South Dakota, Tennessee*, Texas, Washington, Wyoming
-(*Limited taxes on investment income only)
-
-**Features That Competitors Don't Have**:
-- Complete 2024 and 2025 federal tax brackets
-- All 50 US states with accurate tax info
-- State comparison tool for relocation decisions
-- Scenario comparison (before/after raise)
-- Hourly-to-salary conversion utilities
-- Year-to-date tracking with Social Security cap
-- Detailed pre-tax and post-tax deduction handling
-- Marginal vs effective tax rate breakdown
-- Tax bracket information with income-to-next-bracket
+**States with no tax on wages**: Alaska, Florida, Nevada, New Hampshire, South Dakota, Tennessee, Texas, Washington (capital gains tax only), Wyoming.
 
 ### FIRE (Financial Independence Retire Early)
 

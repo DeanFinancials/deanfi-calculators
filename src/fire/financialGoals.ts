@@ -23,6 +23,9 @@
  * @module fire/financialGoals
  */
 
+import { US_MARKET_HISTORY, HISTORICAL_FIRST_YEAR } from './historicalReturns.js';
+import { random, isSeeded, startRunStream, withSeededRandom } from './seededRandom.js';
+
 // =============================================================================
 // TYPES AND INTERFACES
 // =============================================================================
@@ -151,7 +154,18 @@ export interface FinancialGoalsInputs {
   // Annual contributions/withdrawals
   annualContribution: number;       // Pre-retirement
   annualWithdrawal: number;         // Post-retirement
-  contributionGrowthRate?: number;  // Annual increase in contributions
+  /**
+   * Annual increase in contributions. Do not combine with
+   * contributionsInflationAdjusted (that would inflate twice); it is ignored
+   * when contributionsInflationAdjusted is true.
+   */
+  contributionGrowthRate?: number;
+  /**
+   * Grow contributions with the simulated inflation path (today's-dollar
+   * contributions). Takes precedence over contributionGrowthRate, which is
+   * ignored when this is true.
+   */
+  contributionsInflationAdjusted?: boolean;
   
   // Tax and inflation
   taxTreatment: TaxTreatment;
@@ -184,6 +198,8 @@ export interface FinancialGoalsInputs {
   
   // Sequence of returns risk
   analyzeSequenceRisk?: boolean;
+  /** Random seed; defaults to a hash of the inputs so results are repeatable */
+  seed?: number;
   
   // Bootstrap settings
   useBootstrap?: boolean;
@@ -344,83 +360,93 @@ export interface FinancialGoalsResult {
 // =============================================================================
 
 /**
- * Historical annual returns data (1926-2023) - Real returns (inflation-adjusted)
- * Source: Various including Shiller data, FRED
+ * Historical annual data, NOMINAL decimals, from the shared Damodaran dataset
+ * (see historicalReturns.ts for source and year range). Index i is the year
+ * years[i]; each simulated historical year keeps its stock, bond, bill and
+ * inflation values together.
  */
 export const HISTORICAL_DATA = {
-  // Stocks: S&P 500 total return
-  stockReturns: [
-    0.1162, 0.3749, 0.4361, -0.0842, -0.2490, -0.4334, -0.0819, 0.5399, -0.0144, 0.4767,
-    0.3392, -0.3503, 0.3112, -0.0041, -0.0978, -0.1159, 0.2034, 0.3644, 0.1965, 0.3672,
-    -0.0807, 0.0571, 0.0506, 0.1879, 0.3181, 0.2400, 0.1878, -0.0099, 0.5262, 0.3256,
-    0.0744, -0.1046, 0.4372, 0.1198, 0.0047, 0.2689, -0.0850, 0.2280, 0.1645, 0.1245,
-    -0.1006, 0.2398, 0.1106, -0.0850, 0.0401, 0.1431, 0.1898, -0.1466, -0.2647, 0.3720,
-    0.2384, -0.0706, 0.0656, 0.1844, 0.3242, -0.0491, 0.2155, 0.2256, 0.0627, 0.3173,
-    0.1867, 0.0525, 0.1650, 0.3148, -0.0317, 0.3049, 0.0762, 0.1008, 0.0132, 0.3758,
-    0.2296, 0.3336, 0.2858, 0.2104, -0.0910, -0.1189, -0.2210, 0.2869, 0.1088, 0.0491,
-    0.1579, 0.0549, -0.3700, 0.2646, 0.1506, 0.0211, 0.1600, 0.3239, 0.1369, 0.0138,
-    0.1196, 0.2183, -0.0438, 0.3149, 0.1840, 0.2861, -0.1204, 0.2658
-  ],
-  // Bonds: 10-year Treasury
-  bondReturns: [
-    0.0577, 0.0430, 0.0084, 0.0342, 0.0466, -0.0231, 0.1282, 0.0179, 0.1001, 0.0714,
-    0.0025, 0.0460, 0.0445, 0.0232, 0.0300, -0.0088, 0.0297, 0.0276, 0.0125, -0.0072,
-    -0.0259, -0.0041, -0.0010, 0.0168, 0.0070, -0.0193, -0.0051, 0.0003, -0.0120, -0.0673,
-    0.0744, -0.0527, -0.0138, 0.0109, 0.1324, 0.0370, 0.0306, 0.0172, 0.0366, -0.0183,
-    0.1223, 0.0584, -0.0113, -0.0118, 0.0481, -0.0195, 0.0028, 0.0507, -0.0107, 0.0505,
-    0.0095, 0.0127, 0.0191, -0.0008, 0.0143, -0.0056, -0.0117, 0.0113, -0.0007, 0.0135,
-    0.0277, 0.0155, -0.0074, 0.0188, 0.0082, 0.0158, 0.2546, 0.1468, 0.1867, 0.0056,
-    -0.0102, 0.1829, 0.1029, -0.0803, 0.1451, 0.0861, 0.0166, 0.1022, 0.0201, 0.0110,
-    0.1321, -0.1125, 0.0594, 0.0706, 0.0569, -0.0202, 0.0895, 0.0251, 0.0065, 0.0089,
-    -0.0002, 0.0984, 0.0675, -0.1112, 0.0372, -0.0102, -0.1717, 0.0385
-  ],
-  // Inflation (CPI)
-  inflation: [
-    0.0149, -0.0097, -0.0104, 0.0020, -0.0603, -0.0952, -0.1027, -0.0531, 0.0303, 0.0247,
-    0.0142, 0.0309, -0.0210, -0.0048, 0.0096, 0.0572, 0.1080, 0.0629, 0.0229, 0.0228,
-    0.1437, 0.0765, 0.0299, -0.0101, 0.0579, 0.0600, 0.0106, 0.0076, 0.0037, 0.0114,
-    0.0067, 0.0307, 0.0276, 0.0086, 0.0158, 0.0107, 0.0122, 0.0165, 0.0119, 0.0292,
-    0.0246, 0.0557, 0.0449, 0.0330, 0.0620, 0.0911, 0.1324, 0.0758, 0.0904, 0.1331,
-    0.0591, 0.0392, 0.0379, 0.0113, 0.0439, 0.0435, 0.0410, 0.0461, 0.0612, 0.0306,
-    0.0291, 0.0275, 0.0267, 0.0254, 0.0332, 0.0167, 0.0154, 0.0276, 0.0234, 0.0188,
-    0.0334, 0.0163, 0.0270, 0.0339, 0.0256, 0.0307, 0.0168, 0.0238, 0.0340, 0.0326,
-    -0.0036, 0.0164, 0.0316, 0.0214, 0.0146, 0.0076, 0.0074, 0.0212, 0.0241, 0.0184,
-    0.0121, 0.0213, 0.0181, 0.0470, 0.0800, 0.0650, 0.0340, 0.0290
-  ],
-  // Cash/T-bills
-  cashReturns: [
-    0.0327, 0.0311, 0.0305, 0.0458, 0.0236, 0.0107, 0.0050, 0.0015, 0.0016, 0.0017,
-    0.0014, 0.0005, 0.0004, 0.0005, 0.0003, 0.0003, 0.0038, 0.0038, 0.0038, 0.0038,
-    0.0094, 0.0114, 0.0118, 0.0189, 0.0234, 0.0265, 0.0228, 0.0267, 0.0153, 0.0187,
-    0.0298, 0.0339, 0.0227, 0.0432, 0.0356, 0.0254, 0.0288, 0.0352, 0.0393, 0.0463,
-    0.0398, 0.0502, 0.0410, 0.0592, 0.0788, 0.0587, 0.0507, 0.1038, 0.1126, 0.1228,
-    0.0889, 0.0806, 0.0880, 0.0594, 0.0572, 0.0533, 0.0341, 0.0287, 0.0480, 0.0580,
-    0.0560, 0.0352, 0.0303, 0.0438, 0.0526, 0.0499, 0.0473, 0.0481, 0.0443, 0.0225,
-    0.0470, 0.0162, 0.0113, 0.0098, 0.0160, 0.0328, 0.0488, 0.0459, 0.0188, 0.0007,
-    0.0014, 0.0005, 0.0006, 0.0010, 0.0003, 0.0002, 0.0002, 0.0003, 0.0021, 0.0088,
-    0.0194, 0.0226, 0.0052, 0.0004, 0.0456, 0.0530, 0.0502, 0.0448
-  ],
-  years: Array.from({ length: 98 }, (_, i) => 1926 + i)
+  // S&P 500 including dividends
+  stockReturns: Object.freeze([...US_MARKET_HISTORY.stocks]) as readonly number[],
+  // 10-year US Treasury bond
+  bondReturns: Object.freeze([...US_MARKET_HISTORY.bonds]) as readonly number[],
+  // CPI inflation
+  inflation: Object.freeze([...US_MARKET_HISTORY.inflation]) as readonly number[],
+  // 3-month US Treasury bill
+  cashReturns: Object.freeze([...US_MARKET_HISTORY.bills]) as readonly number[],
+  years: Object.freeze(US_MARKET_HISTORY.stocks.map((_, i) => HISTORICAL_FIRST_YEAR + i)) as readonly number[]
 };
+Object.freeze(HISTORICAL_DATA);
 
 /**
  * Default expected returns and volatilities by asset class
  */
 export const DEFAULT_ASSET_ASSUMPTIONS = {
+  // Nominal returns used as the ARITHMETIC mean of each year's draw (the
+  // simulation inflates withdrawals separately, so returns include inflation).
+  // Damodaran 1928-2025: S&P 500 arithmetic 11.85% / compound 10.02%;
+  // 10-year Treasury 4.82% / 4.53%; 3-month T-bill 3.41% / 3.37%.
+  // The 10% stock default is deliberately below the historical arithmetic mean.
   stocks: {
-    expectedReturn: 0.07,  // 7% real
+    expectedReturn: 0.10,  // 10% nominal
     volatility: 0.18       // 18% standard deviation
   },
   bonds: {
-    expectedReturn: 0.025, // 2.5% real
+    expectedReturn: 0.05,  // 5% nominal
     volatility: 0.06       // 6% standard deviation
   },
   cash: {
-    expectedReturn: 0.005, // 0.5% real
+    expectedReturn: 0.033, // 3.3% nominal
     volatility: 0.02       // 2% standard deviation
   },
   stockBondCorrelation: 0.0 // Near zero historically
 };
+
+/**
+ * Lowest annual return a generated (non-historical) draw can take. Normal and
+ * Student-t draws are unbounded below; a return under -100% would make the
+ * portfolio negative, which no real asset can do.
+ */
+const MIN_GENERATED_RETURN = -0.95;
+
+let historicalStatsCache: {
+  stockMean: number; stockVol: number; bondMean: number; bondVol: number; correlation: number;
+  inflationMean: number;
+  /** Compound (geometric) annual averages */
+  stockCompoundMean: number; bondCompoundMean: number;
+  /** Data range */
+  firstYear: number; lastYear: number;
+} | undefined;
+
+/**
+ * Mean, volatility and stock/bond correlation of HISTORICAL_DATA (nominal),
+ * used by the 'statistical' model when the caller gives no assumptions
+ */
+export function getHistoricalReturnStats(): {
+  stockMean: number; stockVol: number; bondMean: number; bondVol: number; correlation: number;
+  inflationMean: number;
+  /** Compound (geometric) annual averages */
+  stockCompoundMean: number; bondCompoundMean: number;
+  /** Data range */
+  firstYear: number; lastYear: number;
+} {
+  if (!historicalStatsCache) {
+    const { stockReturns, bondReturns } = HISTORICAL_DATA;
+    historicalStatsCache = {
+      stockMean: mean(stockReturns),
+      stockVol: standardDeviation(stockReturns),
+      bondMean: mean(bondReturns),
+      bondVol: standardDeviation(bondReturns),
+      correlation: correlation(stockReturns, bondReturns),
+      inflationMean: mean(HISTORICAL_DATA.inflation),
+      stockCompoundMean: compoundMean(stockReturns),
+      bondCompoundMean: compoundMean(bondReturns),
+      firstYear: HISTORICAL_DATA.years[0] ?? HISTORICAL_FIRST_YEAR,
+      lastYear: HISTORICAL_DATA.years[HISTORICAL_DATA.years.length - 1] ?? HISTORICAL_FIRST_YEAR
+    };
+  }
+  return historicalStatsCache;
+}
 
 /**
  * Life stage scenario colors for visualization
@@ -436,12 +462,26 @@ export const SCENARIO_COLORS = {
 // UTILITY FUNCTIONS
 // =============================================================================
 
+/** Inputs that determine how many and which random draws a simulation makes */
+function drawStructureKey(inputs: FinancialGoalsInputs, maxSimulations?: number): unknown {
+  const n = inputs.numberOfSimulations || 10000;
+  return {
+    model: inputs.simulationModel,
+    simulations: maxSimulations ? Math.min(n, maxSimulations) : n,
+    years: inputs.simulationYears || (inputs.lifeExpectancy - inputs.currentAge),
+    bootstrap: inputs.useBootstrap ?? false,
+    blockSize: inputs.blockSize ?? 5,
+    distribution: inputs.distributionType ?? 'normal',
+    degreesOfFreedom: inputs.degreesOfFreedom ?? 5
+  };
+}
+
 /**
  * Generate a random number from standard normal distribution using Box-Muller
  */
 export function generateStandardNormal(): number {
-  const u1 = Math.random();
-  const u2 = Math.random();
+  const u1 = 1 - random(); // (0, 1]: avoids log(0)
+  const u2 = random();
   return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
 }
 
@@ -456,10 +496,13 @@ export function generateNormalReturn(mean: number, stdDev: number): number {
  * Generate a random number from log-normal distribution
  */
 export function generateLogNormalReturn(mean: number, stdDev: number): number {
-  // Convert arithmetic mean/std to log parameters
+  // `mean` is the arithmetic mean of the growth factor (1 + return), e.g. 1.07.
+  // Convert arithmetic mean/std to log parameters: sigma^2 = ln(1 + s^2/m^2),
+  // mu = ln(m) - sigma^2 / 2. The result is a return (growth factor - 1).
   const variance = stdDev * stdDev;
-  const mu = Math.log(mean) - variance / 2;
-  const sigma = Math.sqrt(Math.log(1 + variance / (mean * mean)));
+  const sigmaSquared = Math.log(1 + variance / (mean * mean));
+  const mu = Math.log(mean) - sigmaSquared / 2;
+  const sigma = Math.sqrt(sigmaSquared);
   
   return Math.exp(mu + sigma * generateStandardNormal()) - 1;
 }
@@ -472,19 +515,26 @@ export function generateTDistributionReturn(
   stdDev: number, 
   degreesOfFreedom: number
 ): number {
-  // Generate t-distributed random variable
+  // Student-t variable: Z / sqrt(chi2_df / df), with chi2_df the sum of df
+  // squared standard normals. Scale by sqrt((df - 2) / df) so the returns
+  // keep the requested standard deviation (t variance is df / (df - 2)).
+  const df = Math.max(3, Math.round(degreesOfFreedom));
   const z = generateStandardNormal();
-  const u = 2 * Math.random() - 1;
-  const chi2 = -2 * Math.log(Math.abs(u));
-  const t = z / Math.sqrt(chi2 / degreesOfFreedom);
+  let chi2 = 0;
+  for (let i = 0; i < df; i++) {
+    const n = generateStandardNormal();
+    chi2 += n * n;
+  }
+  const t = z / Math.sqrt(chi2 / df);
   
-  return mean + stdDev * t;
+  // Fat tails can produce draws below -100%; floor at the same -95% as other generators
+  return Math.max(MIN_GENERATED_RETURN, mean + stdDev * t * Math.sqrt((df - 2) / df));
 }
 
 /**
  * Calculate percentile from array
  */
-export function percentile(arr: number[], p: number): number {
+export function percentile(arr: readonly number[], p: number): number {
   const sorted = [...arr].sort((a, b) => a - b);
   const index = (p / 100) * (sorted.length - 1);
   const lower = Math.floor(index);
@@ -501,14 +551,23 @@ export function percentile(arr: number[], p: number): number {
 /**
  * Calculate mean of array
  */
-export function mean(arr: number[]): number {
+export function mean(arr: readonly number[]): number {
   return arr.reduce((sum, val) => sum + val, 0) / arr.length;
+}
+
+/**
+ * Compound (geometric) average annual return of a return series
+ */
+export function compoundMean(arr: readonly number[]): number {
+  if (arr.length === 0) return 0;
+  const growth = arr.reduce((acc, r) => acc * (1 + r), 1);
+  return Math.pow(growth, 1 / arr.length) - 1;
 }
 
 /**
  * Calculate standard deviation
  */
-export function standardDeviation(arr: number[]): number {
+export function standardDeviation(arr: readonly number[]): number {
   const avg = mean(arr);
   const squaredDiffs = arr.map(val => Math.pow(val - avg, 2));
   return Math.sqrt(mean(squaredDiffs));
@@ -517,7 +576,7 @@ export function standardDeviation(arr: number[]): number {
 /**
  * Calculate correlation between two arrays
  */
-export function correlation(arr1: number[], arr2: number[]): number {
+export function correlation(arr1: readonly number[], arr2: readonly number[]): number {
   const n = Math.min(arr1.length, arr2.length);
   const mean1 = mean(arr1.slice(0, n));
   const mean2 = mean(arr2.slice(0, n));
@@ -600,15 +659,28 @@ export function getAllocationAtYear(
  */
 export function generateHistoricalReturns(
   useBootstrap: boolean = false,
-  blockSize: number = 5
+  blockSize: number = 5,
+  historicalIndex?: number
 ): { stockReturn: number; bondReturn: number; cashReturn: number; inflation: number } {
   const data = HISTORICAL_DATA;
   
+  if (historicalIndex !== undefined) {
+    // A specific historical year (used by block bootstrap in runSingleSimulation)
+    const yearIndex = Math.min(Math.max(0, historicalIndex), data.stockReturns.length - 1);
+    return {
+      stockReturn: data.stockReturns[yearIndex],
+      bondReturn: data.bondReturns[yearIndex],
+      cashReturn: data.cashReturns[yearIndex],
+      inflation: data.inflation[yearIndex]
+    };
+  }
+
   if (useBootstrap && blockSize > 1) {
-    // Block bootstrap - select a random starting point and use consecutive years
+    // Single draw from a random block. Without state this is equivalent to a
+    // random year; runSingleSimulation keeps consecutive years together.
     const maxStart = data.stockReturns.length - blockSize;
-    const startIndex = Math.floor(Math.random() * maxStart);
-    const yearIndex = startIndex + Math.floor(Math.random() * blockSize);
+    const startIndex = Math.floor(random() * (maxStart + 1));
+    const yearIndex = startIndex + Math.floor(random() * blockSize);
     
     return {
       stockReturn: data.stockReturns[yearIndex],
@@ -619,7 +691,7 @@ export function generateHistoricalReturns(
   }
   
   // Simple random sampling
-  const randomIndex = Math.floor(Math.random() * data.stockReturns.length);
+  const randomIndex = Math.floor(random() * data.stockReturns.length);
   
   return {
     stockReturn: data.stockReturns[randomIndex],
@@ -649,9 +721,9 @@ export function generateForecastedReturns(
   );
   
   return {
-    stockReturn: stockRet,
-    bondReturn: bondRet,
-    cashReturn: DEFAULT_ASSET_ASSUMPTIONS.cash.expectedReturn + 
+    stockReturn: Math.max(MIN_GENERATED_RETURN, stockRet),
+    bondReturn: Math.max(MIN_GENERATED_RETURN, bondRet),
+    cashReturn: DEFAULT_ASSET_ASSUMPTIONS.cash.expectedReturn +
       generateNormalReturn(0, DEFAULT_ASSET_ASSUMPTIONS.cash.volatility),
     inflation: inflationRate + generateNormalReturn(0, 0.01) // Small inflation variance
   };
@@ -674,8 +746,8 @@ export function generateParameterizedReturns(
   
   switch (distribution) {
     case 'lognormal':
-      stockRet = generateLogNormalReturn(1 + stockReturn, stockVol) - 1;
-      bondRet = generateLogNormalReturn(1 + bondReturn, bondVol) - 1;
+      stockRet = generateLogNormalReturn(1 + stockReturn, stockVol);
+      bondRet = generateLogNormalReturn(1 + bondReturn, bondVol);
       break;
     case 't-distribution':
       stockRet = generateTDistributionReturn(stockReturn, stockVol, degreesOfFreedom);
@@ -688,9 +760,9 @@ export function generateParameterizedReturns(
   }
   
   return {
-    stockReturn: stockRet,
-    bondReturn: bondRet,
-    cashReturn: DEFAULT_ASSET_ASSUMPTIONS.cash.expectedReturn + 
+    stockReturn: Math.max(MIN_GENERATED_RETURN, stockRet),
+    bondReturn: Math.max(MIN_GENERATED_RETURN, bondRet),
+    cashReturn: DEFAULT_ASSET_ASSUMPTIONS.cash.expectedReturn +
       generateNormalReturn(0, DEFAULT_ASSET_ASSUMPTIONS.cash.volatility),
     inflation: inflationRate + generateNormalReturn(0, 0.01)
   };
@@ -707,6 +779,10 @@ export function runSingleSimulation(
   inputs: FinancialGoalsInputs,
   runId: number
 ): SimulationRun {
+  // Own random stream per run when seeded (common random numbers)
+  if (isSeeded()) {
+    startRunStream(runId);
+  }
   const yearlyData: YearlySimulationData[] = [];
   let portfolioValue = inputs.initialPortfolioValue;
   let peakValue = portfolioValue;
@@ -714,9 +790,14 @@ export function runSingleSimulation(
   let success = true;
   const allReturns: number[] = [];
   
-  // Track cumulative inflation for real value calculations
+  // Track cumulative inflation since today; amounts are entered in today's dollars
   let cumulativeInflation = 1;
   
+  // Block bootstrap state: consecutive historical years within a block
+  const historicalLength = HISTORICAL_DATA.stockReturns.length;
+  const blockSize = Math.max(1, Math.min(inputs.blockSize ?? 5, historicalLength));
+  let blockStart = 0;
+
   for (let year = 0; year < inputs.simulationYears; year++) {
     const age = inputs.currentAge + year;
     const isRetired = age >= inputs.retirementAge;
@@ -733,10 +814,30 @@ export function runSingleSimulation(
     
     switch (inputs.simulationModel) {
       case 'historical':
-        returns = generateHistoricalReturns(inputs.useBootstrap, inputs.blockSize);
+        if (inputs.useBootstrap && blockSize > 1) {
+          if (year % blockSize === 0) {
+            blockStart = Math.floor(random() * (historicalLength - blockSize + 1));
+          }
+          returns = generateHistoricalReturns(true, blockSize, blockStart + (year % blockSize));
+        } else {
+          returns = generateHistoricalReturns();
+        }
         break;
+      case 'statistical': {
+        // Normal draws using the historical data's own mean, volatility and
+        // stock/bond correlation unless the caller overrides them
+        const stats = getHistoricalReturnStats();
+        returns = generateForecastedReturns(
+          inputs.expectedStockReturn ?? stats.stockMean,
+          inputs.stockVolatility ?? stats.stockVol,
+          inputs.expectedBondReturn ?? stats.bondMean,
+          inputs.bondVolatility ?? stats.bondVol,
+          inputs.stockBondCorrelation ?? stats.correlation,
+          inputs.inflationRate ?? 0.025
+        );
+        break;
+      }
       case 'forecasted':
-      case 'statistical':
         returns = generateForecastedReturns(
           inputs.expectedStockReturn ?? DEFAULT_ASSET_ASSUMPTIONS.stocks.expectedReturn,
           inputs.stockVolatility ?? DEFAULT_ASSET_ASSUMPTIONS.stocks.volatility,
@@ -774,7 +875,11 @@ export function runSingleSimulation(
       otherWeight * (returns.stockReturn * 0.5 + returns.bondReturn * 0.5); // Other assumed 50/50
     
     allReturns.push(portfolioReturn);
-    cumulativeInflation *= (1 + returns.inflation);
+    // 'fixed' = a constant inflationRate every year; otherwise use the
+    // model's inflation draw (historical CPI or rate plus noise)
+    const yearInflation = inputs.inflationModel === 'fixed'
+      ? (inputs.inflationRate ?? 0.025)
+      : returns.inflation;
     
     // Calculate contribution or withdrawal
     let contribution = 0;
@@ -782,23 +887,25 @@ export function runSingleSimulation(
     
     if (isRetired) {
       // Retirement - withdrawing
-      withdrawal = inputs.annualWithdrawal;
+      // Withdrawal is in today's dollars: grow it with inflation to date
+      withdrawal = inputs.annualWithdrawal * cumulativeInflation;
       
-      // Adjust for inflation if needed
-      if (inputs.inflationModel !== 'fixed') {
-        withdrawal *= cumulativeInflation;
-      }
-      
-      // Apply tax if pre-tax
-      if (inputs.taxTreatment === 'pre-tax' && inputs.effectiveTaxRate) {
-        withdrawal *= (1 + inputs.effectiveTaxRate);
+      // Pre-tax accounts: gross up so the after-tax amount equals the target
+      if (inputs.taxTreatment === 'pre-tax' && inputs.effectiveTaxRate && inputs.effectiveTaxRate < 1) {
+        withdrawal /= (1 - inputs.effectiveTaxRate);
       }
     } else {
       // Accumulation - contributing
       contribution = inputs.annualContribution;
       
-      // Apply contribution growth
-      if (inputs.contributionGrowthRate) {
+      // Contributions in today's dollars grow with the same inflation path as withdrawals
+      if (inputs.contributionsInflationAdjusted) {
+        contribution *= cumulativeInflation;
+      }
+
+      // Apply contribution growth (not combined with inflation adjustment,
+      // which would inflate contributions twice)
+      if (inputs.contributionGrowthRate && !inputs.contributionsInflationAdjusted) {
         contribution *= Math.pow(1 + inputs.contributionGrowthRate, year);
       }
     }
@@ -826,6 +933,10 @@ export function runSingleSimulation(
       }
     }
     
+
+    // Inflation for this year applies from next year's cashflows on
+    cumulativeInflation *= (1 + yearInflation);
+
     const netCashflow = contribution - withdrawal;
     
     // Calculate portfolio values
@@ -871,8 +982,8 @@ export function runSingleSimulation(
       withdrawal,
       netCashflow,
       portfolioReturn,
-      inflation: returns.inflation,
-      realReturn: portfolioReturn - returns.inflation,
+      inflation: yearInflation,
+      realReturn: (1 + portfolioReturn) / (1 + yearInflation) - 1,
       stocksValue,
       bondsValue,
       cashValue,
@@ -886,10 +997,11 @@ export function runSingleSimulation(
     }
   }
   
-  // Calculate annualized return
-  const totalReturn = portfolioValue / inputs.initialPortfolioValue;
-  const years = yearlyData.length;
-  const annualizedReturn = Math.pow(totalReturn, 1 / years) - 1;
+  // Annualized (geometric mean) portfolio return, excluding cashflows
+  const growth = allReturns.reduce((acc, r) => acc * (1 + r), 1);
+  const annualizedReturn = allReturns.length > 0 && growth > 0
+    ? Math.pow(growth, 1 / allReturns.length) - 1
+    : -1;
   const volatility = standardDeviation(allReturns);
   
   return {
@@ -909,29 +1021,35 @@ export function runSingleSimulation(
  * Analyze sequence of returns risk
  */
 export function analyzeSequenceOfReturnsRisk(
-  simulations: SimulationRun[]
+  simulations: SimulationRun[],
+  startYear: number = 0
 ): SequenceRiskAnalysis {
+  // startYear: simulation year that retirement begins; sequence risk is about
+  // the first years of withdrawals, not the first years of the simulation
   const firstFiveYearReturns: number[] = [];
   const successFlags: number[] = [];
+  const includedSims: SimulationRun[] = [];
   
   for (const sim of simulations) {
-    if (sim.yearlyData.length >= 5) {
-      const first5Return = sim.yearlyData
-        .slice(0, 5)
+    // Keep runs that depleted early: dropping them would hide the worst sequences
+    const window = sim.yearlyData.slice(startYear, startYear + 5);
+    if (window.length > 0) {
+      const first5Return = window
         .reduce((acc, year) => acc * (1 + year.portfolioReturn), 1) - 1;
       firstFiveYearReturns.push(first5Return);
       successFlags.push(sim.success ? 1 : 0);
+      includedSims.push(sim);
     }
   }
   
-  const worstFirst5 = Math.min(...firstFiveYearReturns);
-  const bestFirst5 = Math.max(...firstFiveYearReturns);
+  const worstFirst5 = firstFiveYearReturns.length > 0 ? Math.min(...firstFiveYearReturns) : 0;
+  const bestFirst5 = firstFiveYearReturns.length > 0 ? Math.max(...firstFiveYearReturns) : 0;
   const corr = correlation(firstFiveYearReturns, successFlags);
   
   // Find high-risk years (years where bad returns correlated with failure)
   const highRiskYears: number[] = [];
   for (let year = 0; year < 10; year++) {
-    const yearReturns = simulations.map(s => s.yearlyData[year]?.portfolioReturn ?? 0);
+    const yearReturns = includedSims.map(s => s.yearlyData[startYear + year]?.portfolioReturn ?? 0);
     const yearCorr = correlation(yearReturns, successFlags);
     if (yearCorr > 0.3) {
       highRiskYears.push(year + 1);
@@ -976,6 +1094,15 @@ export function generateLifeStageScenarios(
   baseInputs: FinancialGoalsInputs,
   scenarios: { name: string; modifications: Partial<FinancialGoalsInputs> }[]
 ): LifeStageScenario[] {
+  return withSeededRandom(drawStructureKey(baseInputs, 1000), baseInputs.seed, () =>
+    generateLifeStageScenariosImpl(baseInputs, scenarios)
+  );
+}
+
+function generateLifeStageScenariosImpl(
+  baseInputs: FinancialGoalsInputs,
+  scenarios: { name: string; modifications: Partial<FinancialGoalsInputs> }[]
+): LifeStageScenario[] {
   const colors = Object.values(SCENARIO_COLORS);
   const results: LifeStageScenario[] = [];
   
@@ -1014,7 +1141,9 @@ export function generateLifeStageScenarios(
       insights.push('Very early retirement - sequence risk is elevated');
     }
     
-    if (modifiedInputs.annualWithdrawal / modifiedInputs.initialPortfolioValue > 0.04) {
+    // Today's portfolio is only the withdrawal base when already retired
+    if (modifiedInputs.currentAge >= modifiedInputs.retirementAge &&
+        modifiedInputs.annualWithdrawal / modifiedInputs.initialPortfolioValue > 0.04) {
       insights.push('Withdrawal rate above 4% - consider reducing');
     }
     
@@ -1038,6 +1167,12 @@ export function generateLifeStageScenarios(
  * Run sensitivity analysis
  */
 export function runSensitivityAnalysis(
+  baseInputs: FinancialGoalsInputs
+): SensitivityResult[] {
+  return withSeededRandom(drawStructureKey(baseInputs, 500), baseInputs.seed, () => runSensitivityAnalysisImpl(baseInputs));
+}
+
+function runSensitivityAnalysisImpl(
   baseInputs: FinancialGoalsInputs
 ): SensitivityResult[] {
   const results: SensitivityResult[] = [];
@@ -1122,8 +1257,9 @@ export function generateRecommendations(
   }
   
   // Withdrawal rate recommendations
+  // Only meaningful when today's portfolio is the retirement portfolio
   const withdrawalRate = inputs.annualWithdrawal / inputs.initialPortfolioValue;
-  if (withdrawalRate > 0.04) {
+  if (inputs.currentAge >= inputs.retirementAge && withdrawalRate > 0.04) {
     recommendations.push(`Your withdrawal rate of ${(withdrawalRate * 100).toFixed(1)}% is above the traditional 4% rule`);
   }
   
@@ -1178,8 +1314,9 @@ export function generateWarnings(inputs: FinancialGoalsInputs): string[] {
   }
   
   // Withdrawal rate warnings
+  // Only meaningful when today's portfolio is the retirement portfolio
   const withdrawalRate = inputs.annualWithdrawal / inputs.initialPortfolioValue;
-  if (withdrawalRate > 0.06) {
+  if (inputs.currentAge >= inputs.retirementAge && withdrawalRate > 0.06) {
     warnings.push(`High withdrawal rate (${(withdrawalRate * 100).toFixed(1)}%) may deplete portfolio quickly`);
   }
   
@@ -1208,6 +1345,10 @@ export function generateWarnings(inputs: FinancialGoalsInputs): string[] {
  * @returns Complete simulation results with analysis
  */
 export function calculateFinancialGoals(inputs: FinancialGoalsInputs): FinancialGoalsResult {
+  return withSeededRandom(drawStructureKey(inputs), inputs.seed, () => calculateFinancialGoalsImpl(inputs));
+}
+
+function calculateFinancialGoalsImpl(inputs: FinancialGoalsInputs): FinancialGoalsResult {
   const startTime = Date.now();
   
   // Validate and normalize inputs
@@ -1247,9 +1388,8 @@ export function calculateFinancialGoals(inputs: FinancialGoalsInputs): Financial
   // Calculate yearly percentile paths
   const yearlyPercentiles: FinancialGoalsResult['yearlyPercentiles'] = [];
   for (let year = 0; year < normalizedInputs.simulationYears; year++) {
-    const yearValues = simulations
-      .filter(s => s.yearlyData[year])
-      .map(s => s.yearlyData[year].portfolioValueEnd);
+    // Depleted runs count as $0 so percentile paths are not survivor-biased
+    const yearValues = simulations.map(s => s.yearlyData[year]?.portfolioValueEnd ?? 0);
     
     if (yearValues.length > 0) {
       yearlyPercentiles.push({
@@ -1285,7 +1425,10 @@ export function calculateFinancialGoals(inputs: FinancialGoalsInputs): Financial
   // Sequence risk analysis
   let sequenceRiskAnalysis: SequenceRiskAnalysis | undefined;
   if (inputs.analyzeSequenceRisk) {
-    sequenceRiskAnalysis = analyzeSequenceOfReturnsRisk(simulations);
+    sequenceRiskAnalysis = analyzeSequenceOfReturnsRisk(
+      simulations,
+      Math.max(0, inputs.retirementAge - inputs.currentAge)
+    );
   }
   
   // Generate recommendations
@@ -1383,7 +1526,9 @@ export function calculateRequiredPortfolio(
   // Solve for PV
   
   const futureValueFactor = Math.pow(1 + expectedReturn, yearsUntilRetirement);
-  const annuityFactor = (futureValueFactor - 1) / expectedReturn;
+  const annuityFactor = expectedReturn === 0
+    ? yearsUntilRetirement
+    : (futureValueFactor - 1) / expectedReturn;
   const futureContributions = annualContribution * annuityFactor;
   
   const currentPortfolioNeeded = (portfolioAtRetirement - futureContributions) / futureValueFactor;
@@ -1417,25 +1562,14 @@ export function calculateYearsToFI(
     return 0;
   }
   
-  // Newton's method approximation
-  let years = 10;
-  for (let i = 0; i < 100; i++) {
-    const fv = currentPortfolio * Math.pow(1 + expectedReturn, years) +
-      annualContribution * (Math.pow(1 + expectedReturn, years) - 1) / expectedReturn;
-    
-    if (Math.abs(fv - targetPortfolio) < 1) {
-      break;
+  // Year-by-year: first whole year the balance reaches the target
+  let balance = currentPortfolio;
+  for (let years = 1; years <= 100; years++) {
+    balance = balance * (1 + expectedReturn) + annualContribution;
+    if (balance >= targetPortfolio) {
+      return years;
     }
-    
-    // Adjust estimate
-    if (fv < targetPortfolio) {
-      years += 1;
-    } else {
-      years -= 0.5;
-    }
-    
-    years = Math.max(0, years);
   }
   
-  return Math.ceil(years);
+  return Infinity;
 }

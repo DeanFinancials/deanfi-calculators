@@ -106,7 +106,8 @@ export function calculateClaimingStrategy(inputs: SocialSecurityInputs): Claimin
   const annualBenefit = monthlyBenefit * 12;
   
   // Calculate lifetime benefits
-  const yearsReceiving = inputs.lifeExpectancy - inputs.claimingAge;
+  // No benefits are received if life expectancy is at or before the claiming age
+  const yearsReceiving = Math.max(0, inputs.lifeExpectancy - inputs.claimingAge);
   const monthsReceiving = yearsReceiving * 12;
   const lifetimeBenefits = monthlyBenefit * monthsReceiving;
   
@@ -116,13 +117,15 @@ export function calculateClaimingStrategy(inputs: SocialSecurityInputs): Claimin
   let investedEndingBalance: number | undefined;
   
   // Optional: Calculate invested balance if investing portion of benefits
-  if (inputs.investmentReturn && inputs.investmentPercentage) {
+  if (inputs.investmentReturn !== undefined && inputs.investmentPercentage !== undefined) {
     const monthlyInvestment = monthlyBenefit * (inputs.investmentPercentage / 100);
     const monthlyReturn = inputs.investmentReturn / 100 / 12;
     
-    // Future value of annuity formula
-    investedEndingBalance = monthlyInvestment * 
-      (((1 + monthlyReturn) ** monthsReceiving - 1) / monthlyReturn);
+    // Future value of annuity formula (straight sum at a 0% return)
+    investedEndingBalance = monthlyReturn === 0
+      ? monthlyInvestment * monthsReceiving
+      : monthlyInvestment *
+        (((1 + monthlyReturn) ** monthsReceiving - 1) / monthlyReturn);
   }
   
   return {
@@ -132,7 +135,7 @@ export function calculateClaimingStrategy(inputs: SocialSecurityInputs): Claimin
     lifetimeBenefits: Math.round(lifetimeBenefits),
     adjustmentPercentage: Math.round(adjustmentPercentage * 10) / 10,
     breakEvenAge: null, // Calculated separately in comparison
-    investedEndingBalance: investedEndingBalance ? Math.round(investedEndingBalance) : undefined
+    investedEndingBalance: investedEndingBalance !== undefined ? Math.round(investedEndingBalance) : undefined
   };
 }
 
@@ -140,30 +143,35 @@ export function calculateClaimingStrategy(inputs: SocialSecurityInputs): Claimin
  * Calculate break-even age between two claiming strategies
  * 
  * Break-even is when cumulative benefits from delayed claiming
- * surpass cumulative benefits from early claiming.
+ * catch up with cumulative benefits from early claiming. Solves
+ * early × (age − earlyAge) = delayed × (age − delayedAge) exactly and
+ * rounds up to the next whole month.
  * 
  * @param earlyStrategy - Results from claiming early
  * @param delayedStrategy - Results from claiming later
- * @returns Break-even age, or null if delayed never breaks even
+ * @returns Break-even age in years (month precision), or null if delayed never breaks even by maxAge
  */
 export function calculateBreakEven(
   earlyStrategy: ClaimingStrategy,
   delayedStrategy: ClaimingStrategy,
   maxAge: number = 100
 ): number | null {
-  for (let age = delayedStrategy.claimingAge; age <= maxAge; age++) {
-    const monthsSinceEarlyClaim = (age - earlyStrategy.claimingAge) * 12;
-    const monthsSinceDelayedClaim = (age - delayedStrategy.claimingAge) * 12;
-    
-    const earlyTotal = earlyStrategy.monthlyBenefit * monthsSinceEarlyClaim;
-    const delayedTotal = delayedStrategy.monthlyBenefit * monthsSinceDelayedClaim;
-    
-    if (delayedTotal >= earlyTotal) {
-      return age;
-    }
+  const early = earlyStrategy.monthlyBenefit;
+  const delayed = delayedStrategy.monthlyBenefit;
+  if (delayed <= early) {
+    return null; // Delayed strategy never catches up
   }
   
-  return null; // Delayed strategy never breaks even
+  const crossoverAge =
+    (delayed * delayedStrategy.claimingAge - early * earlyStrategy.claimingAge) /
+    (delayed - early);
+  // Round up to a whole month (small tolerance for floating-point noise)
+  const breakEvenAge = Math.ceil(crossoverAge * 12 - 1e-9) / 12;
+
+  if (breakEvenAge > maxAge) {
+    return null; // Delayed strategy never breaks even
+  }
+  return Math.max(breakEvenAge, delayedStrategy.claimingAge);
 }
 
 /**

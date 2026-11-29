@@ -19,7 +19,7 @@ export interface MortgageInputs {
 export interface MortgageAmortizationEntry {
   month: number;
   year: number;
-  payment: number; // P&I only
+  payment: number; // P&I actually paid this month (includes any extra principal; final payment may be smaller)
   principal: number;
   interest: number;
   taxes: number;
@@ -51,6 +51,15 @@ export interface MortgageSummary {
 }
 
 /**
+ * PMI terminates automatically when the balance on the ORIGINAL amortization
+ * schedule (ignoring extra payments) reaches 78% of the original home value
+ * (Homeowners Protection Act), or at the midpoint of the amortization period,
+ * whichever comes first. Borrowers can request removal at 80% based on
+ * the actual balance; that request is not modelled here.
+ */
+const PMI_CANCEL_LTV = 0.78;
+
+/**
  * Calculate monthly PMI amount
  * 
  * PMI is required when down payment < 20%
@@ -80,7 +89,9 @@ function calculateMonthlyPMI(loanAmount: number, homeValue: number): number {
  * - Principal & Interest (standard amortization)
  * - Property Taxes (based on home value)
  * - Homeowners Insurance
- * - PMI (if down payment < 20%, removed when equity reaches 20%)
+ * - PMI (if down payment < 20%; cancelled automatically once the scheduled
+ *   balance, without extra payments, reaches 78% of the original home value,
+ *   or at the loan's midpoint, whichever comes first)
  * - HOA Fees
  * - Extra Payments (reduces principal faster)
  * 
@@ -88,8 +99,10 @@ function calculateMonthlyPMI(loanAmount: number, homeValue: number): number {
  * @returns Complete mortgage summary and amortization schedule
  */
 export function calculateMortgage(inputs: MortgageInputs): MortgageSummary {
-  const loanAmount = inputs.homePrice - inputs.downPayment;
-  const downPaymentPercentage = (inputs.downPayment / inputs.homePrice) * 100;
+  // A down payment above the price can't finance less than nothing
+  const downPayment = Math.min(inputs.downPayment, inputs.homePrice);
+  const loanAmount = Math.max(0, inputs.homePrice - downPayment);
+  const downPaymentPercentage = (downPayment / inputs.homePrice) * 100;
   const monthlyRate = inputs.interestRate / 100 / 12;
   const termMonths = inputs.loanTermYears * 12;
   
@@ -112,6 +125,8 @@ export function calculateMortgage(inputs: MortgageInputs): MortgageSummary {
   
   const schedule: MortgageAmortizationEntry[] = [];
   let balance = loanAmount;
+  // Balance on the original schedule (no extra payments), used for PMI cancellation
+  let scheduledBalance = loanAmount;
   let totalInterest = 0;
   let totalPrincipal = 0;
   let month = 0;
@@ -119,6 +134,13 @@ export function calculateMortgage(inputs: MortgageInputs): MortgageSummary {
   while (balance > 0.01 && month < termMonths) {
     month++;
     
+    // PMI is charged this month unless the original schedule has already reached
+    // 78% LTV, or the loan is past the midpoint of its term (12 USC 4902(c))
+    if (scheduledBalance <= inputs.homePrice * PMI_CANCEL_LTV || month > termMonths / 2) {
+      monthlyPMI = 0;
+    }
+    scheduledBalance -= monthlyPI - scheduledBalance * monthlyRate;
+
     // Calculate interest for this month
     const interestPayment = balance * monthlyRate;
     let principalPayment = monthlyPI - interestPayment;
@@ -139,17 +161,13 @@ export function calculateMortgage(inputs: MortgageInputs): MortgageSummary {
     const equity = inputs.homePrice - balance;
     const equityPercentage = (equity / inputs.homePrice) * 100;
     
-    // Remove PMI once equity reaches 20%
-    if (equityPercentage >= 20) {
-      monthlyPMI = 0;
-    }
-    
-    const totalMonthly = monthlyPI + monthlyTaxes + monthlyInsurance + monthlyPMI + monthlyHOA;
+    const paymentPI = interestPayment + principalPayment;
+    const totalMonthly = paymentPI + monthlyTaxes + monthlyInsurance + monthlyPMI + monthlyHOA;
     
     schedule.push({
       month,
       year: Math.floor((month - 1) / 12) + 1,
-      payment: Math.round(monthlyPI * 100) / 100,
+      payment: Math.round(paymentPI * 100) / 100,
       principal: Math.round(principalPayment * 100) / 100,
       interest: Math.round(interestPayment * 100) / 100,
       taxes: Math.round(monthlyTaxes * 100) / 100,
@@ -170,7 +188,8 @@ export function calculateMortgage(inputs: MortgageInputs): MortgageSummary {
   const initialTotalMonthly = monthlyPI + monthlyTaxes + monthlyInsurance + initialMonthlyPMI + monthlyHOA;
   
   // Calculate total cost over life of loan
-  const totalPIPayments = monthlyPI * schedule.length;
+  // Actual P&I paid, including extra principal and the smaller final payment
+  const totalPIPayments = totalPrincipal + totalInterest;
   const totalTaxPayments = monthlyTaxes * schedule.length;
   const totalInsurancePayments = monthlyInsurance * schedule.length;
   const totalPMIPayments = schedule.reduce((sum, entry) => sum + entry.pmi, 0);
@@ -179,7 +198,7 @@ export function calculateMortgage(inputs: MortgageInputs): MortgageSummary {
   
   return {
     loanAmount: Math.round(loanAmount),
-    downPaymentAmount: Math.round(inputs.downPayment),
+    downPaymentAmount: Math.round(downPayment),
     downPaymentPercentage: Math.round(downPaymentPercentage * 10) / 10,
     monthlyPrincipalInterest: Math.round(monthlyPI),
     monthlyTaxes: Math.round(monthlyTaxes),

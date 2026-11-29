@@ -97,6 +97,8 @@ export interface CDResult {
   realReturn?: number;
   /** Inflation-adjusted maturity value (if inflation rate provided) */
   realMaturityValue?: number;
+  /** Annualized inflation-adjusted return as decimal: (1 + realReturn)^(12 / termMonths) - 1 (if inflation provided) */
+  realAnnualRate?: number;
 }
 
 /**
@@ -283,7 +285,12 @@ export function aprToApy(apr: number, compoundingFrequency: CDCompoundingFrequen
 }
 
 /**
- * Calculate compound interest for a given period
+ * Value of a deposit after a (possibly fractional) number of compounding periods.
+ *
+ * Whole periods compound; interest for a final partial period accrues as
+ * simple interest, as banks pay accrued interest at maturity/withdrawal.
+ * A term shorter than one compounding period (e.g. 6 months with annual
+ * compounding) must still earn its accrued interest.
  */
 function calculateCompoundInterest(
   principal: number,
@@ -291,7 +298,10 @@ function calculateCompoundInterest(
   periodsPerYear: number,
   totalPeriods: number
 ): number {
-  return principal * Math.pow(1 + apr / periodsPerYear, totalPeriods);
+  const ratePerPeriod = apr / periodsPerYear;
+  const wholePeriods = Math.floor(totalPeriods + 1e-9);
+  const fraction = Math.max(0, totalPeriods - wholePeriods);
+  return principal * Math.pow(1 + ratePerPeriod, wholePeriods) * (1 + ratePerPeriod * fraction);
 }
 
 // =============================================================================
@@ -332,7 +342,7 @@ export function calculateCD(inputs: CDInputs): CDResult {
   
   // Calculate total compounding periods
   const termYears = termMonths / 12;
-  const totalPeriods = Math.floor(periodsPerYear * termYears);
+  const totalPeriods = periodsPerYear * termYears;
   
   // Calculate maturity value
   const maturityValue = calculateCompoundInterest(principal, apr, periodsPerYear, totalPeriods);
@@ -352,9 +362,9 @@ export function calculateCD(inputs: CDInputs): CDResult {
   
   for (let month = 1; month <= termMonths; month++) {
     const startingBalance = currentBalance;
-    // Calculate periods in this month
-    const periodsInMonth = periodsPerYear / 12;
-    const endingBalance = calculateCompoundInterest(startingBalance, apr, periodsPerYear, periodsInMonth);
+    // Accrued value at the end of this month (same rule as the maturity value,
+    // so the last row always equals maturityValue)
+    const endingBalance = calculateCompoundInterest(principal, apr, periodsPerYear, (periodsPerYear * month) / 12);
     const interestEarned = endingBalance - startingBalance;
     cumulativeInterest += interestEarned;
     
@@ -403,6 +413,7 @@ export function calculateCD(inputs: CDInputs): CDResult {
     
     result.realReturn = realReturnRate;
     result.realMaturityValue = realMaturityValue;
+    result.realAnnualRate = Math.pow(1 + realReturnRate, 12 / termMonths) - 1;
   }
 
   return result;
@@ -428,6 +439,9 @@ export function buildCDLadder(
   }
   if (totalAmount <= 0) {
     throw new Error('Total amount must be greater than 0');
+  }
+  if (Object.keys(rates).length === 0) {
+    throw new Error('At least one term rate is required');
   }
 
   // Calculate term interval
@@ -648,6 +662,19 @@ export function compareCDScenarios(scenarios: CDScenario[]): CDComparisonResult 
 }
 
 /**
+ * Interest earned over a term at a given APY, compounding at the APY
+ * (principal × ((1 + APY)^(termMonths / 12) − 1)).
+ *
+ * @param principal - Initial deposit
+ * @param apy - Annual Percentage Yield as decimal
+ * @param termMonths - Term in months
+ * @returns Total interest earned over the term
+ */
+export function calculateInterestForTerm(principal: number, apy: number, termMonths: number): number {
+  return principal * (Math.pow(1 + apy, termMonths / 12) - 1);
+}
+
+/**
  * Quick CD calculation for simple use cases
  * 
  * @param principal - Initial deposit
@@ -679,6 +706,8 @@ export function getTypicalPenalty(termMonths: number): EarlyWithdrawalPenalty {
     return TYPICAL_PENALTIES['6-months'];
   } else if (termMonths <= 12) {
     return TYPICAL_PENALTIES['12-months'];
+  } else if (termMonths <= 18) {
+    return TYPICAL_PENALTIES['18-months'];
   } else if (termMonths <= 24) {
     return TYPICAL_PENALTIES['24-months'];
   } else if (termMonths <= 36) {

@@ -9,6 +9,9 @@
  * @see https://www.npmjs.com/package/@deanfinancials/calculators
  */
 
+import { US_MARKET_HISTORY, HISTORICAL_FIRST_YEAR } from './historicalReturns.js';
+import { random, startRunStream, withSeededRandom } from './seededRandom.js';
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -59,8 +62,15 @@ export interface SWRInputs {
   simulationMethod?: SimulationMethod;
   /** Expected inflation rate (default: 3%) */
   inflationRate?: number;
+  /**
+   * Historical method only: index withdrawals and supplemental income by each
+   * year's actual CPI (default true). inflationRate then applies to Monte Carlo.
+   */
+  historicalInflation?: boolean;
   /** Number of Monte Carlo simulations (default: 10000) */
   monteCarloRuns?: number;
+  /** Random seed for Monte Carlo; defaults to a hash of the inputs so results are repeatable */
+  seed?: number;
   /** For guardrails: upper guardrail (default: 20% above initial) */
   upperGuardrail?: number;
   /** For guardrails: lower guardrail (default: 20% below initial) */
@@ -311,37 +321,19 @@ export interface SWRResult {
 // ============================================================================
 
 /**
- * Historical annual returns by asset class (1926-2023)
- * Source: Various academic studies and market data
+ * Historical annual returns by asset class, in PERCENT (nominal), from the
+ * shared Damodaran dataset (see historicalReturns.ts for source and range).
+ * Index i is the year HISTORICAL_FIRST_YEAR + i.
  */
 export const HISTORICAL_RETURNS = {
-  // Stocks (S&P 500 or equivalent)
-  stocks: [
-    11.62, 37.49, 43.61, -8.42, -24.90, -43.34, -8.19, 53.99, -1.44, 47.67,
-    33.92, -35.03, 31.12, -0.41, -9.78, -11.59, 20.34, 25.90, 19.75, 36.44,
-    -8.07, 5.71, 5.50, 18.79, 31.71, 24.02, 18.37, -0.99, 52.62, 31.56,
-    6.56, -10.78, 43.36, 11.96, 0.47, 26.89, -8.73, 22.80, 16.48, 12.45,
-    -10.06, 23.98, 11.06, -8.50, 3.91, 14.31, 18.98, -14.66, -26.47, 37.20,
-    23.84, -7.18, 6.56, 18.44, 32.50, -4.91, 21.55, 22.56, 6.27, 31.73,
-    18.67, 5.25, 16.61, 31.69, -3.10, 30.47, 7.62, 10.08, 1.32, 37.58,
-    22.96, 33.36, 28.58, 21.04, -9.10, -11.89, -22.10, 28.68, 10.88, 4.91,
-    15.79, 5.49, -37.00, 26.46, 15.06, 2.11, 16.00, 32.39, 13.69, 1.38,
-    11.96, 21.83, -4.38, 31.49, 18.40, 28.71, -18.11, 26.29
-  ],
-  // Bonds (10-year Treasury or aggregate bond)
-  bonds: [
-    7.77, 8.93, 0.10, 3.42, 4.66, 16.84, -0.07, 10.03, 13.84, 4.98,
-    7.52, 0.23, 5.53, 5.94, 6.09, -0.10, 3.22, 1.93, 2.81, -1.34,
-    -0.10, 7.46, -2.22, 3.40, 0.06, 3.84, 7.19, -0.78, 1.02, -1.29,
-    11.64, -2.35, 3.86, -2.26, 16.75, 0.97, 3.20, -1.20, 15.98, 9.79,
-    2.82, 0.67, 5.00, 6.18, 12.11, 3.75, 15.00, -1.18, -3.06, 23.48,
-    -3.92, 16.00, 32.27, 3.67, 13.73, 24.44, -4.96, 8.22, 17.69, 6.24,
-    15.00, -0.82, 8.96, 14.21, -7.77, 23.22, 1.43, 9.94, 14.92, -8.25,
-    16.66, 5.57, 9.42, 11.63, 8.44, 8.06, 10.25, 4.34, 2.43, 4.49,
-    10.27, 5.24, 6.97, -2.02, 6.54, 7.84, 2.21, -2.15, 0.55, 10.75,
-    -0.02, 3.54, 8.72, -1.54, 7.51, -1.54, -13.01, 3.96
-  ]
-} as const;
+  // S&P 500 including dividends
+  stocks: Object.freeze(US_MARKET_HISTORY.stocks.map(r => r * 100)),
+  // 10-year US Treasury bond
+  bonds: Object.freeze(US_MARKET_HISTORY.bonds.map(r => r * 100)),
+  // CPI inflation
+  inflation: Object.freeze(US_MARKET_HISTORY.inflation.map(r => r * 100))
+};
+Object.freeze(HISTORICAL_RETURNS);
 
 /**
  * Trinity Study success rates (30-year period, various allocations)
@@ -413,10 +405,11 @@ export function getBlendedReturn(
  */
 export function generateRandomReturn(mean: number, stdDev: number): number {
   // Box-Muller transform for normal distribution
-  const u1 = Math.random();
-  const u2 = Math.random();
+  const u1 = 1 - random(); // (0, 1]: avoids log(0)
+  const u2 = random();
   const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  return mean + stdDev * z;
+  // Floor at -95%: a normal draw can fall below -100%, which no portfolio can lose
+  return Math.max(-0.95, mean + stdDev * z);
 }
 
 /**
@@ -482,7 +475,8 @@ export function runHistoricalSimulation(
     floorWithdrawal,
     ceilingWithdrawal,
     supplementalIncome = 0,
-    supplementalIncomeStartYear = 999
+    supplementalIncomeStartYear = 999,
+    historicalInflation = true
   } = inputs;
   
   const yearlyData: SWRYearlyData[] = [];
@@ -503,11 +497,19 @@ export function runHistoricalSimulation(
     const yearIndex = startYearIndex + year - 1;
     const returnRate = getBlendedReturn(allocation, yearIndex);
     
-    // Calculate supplemental income
-    const suppIncome = year >= supplementalIncomeStartYear ? supplementalIncome : 0;
+    // Update inflation: year 1 uses today's dollars; each later year is raised
+    // by the previous year's actual CPI (Trinity-study method), or by the
+    // flat inflationRate when historicalInflation is false
+    if (year > 1) {
+      const priorYearInflation = historicalInflation
+        ? (HISTORICAL_RETURNS.inflation[(yearIndex - 1) % HISTORICAL_RETURNS.inflation.length] ?? inflationRate * 100) / 100
+        : inflationRate;
+      inflationFactor *= (1 + priorYearInflation);
+    }
+
+    // Supplemental income (e.g. Social Security) is in today's dollars and indexed to inflation
+    const suppIncome = year >= supplementalIncomeStartYear ? supplementalIncome * inflationFactor : 0;
     
-    // Update inflation
-    inflationFactor *= (1 + inflationRate);
     
     // Calculate withdrawal based on strategy
     let withdrawal = currentWithdrawal;
@@ -525,7 +527,8 @@ export function runHistoricalSimulation(
         
       case 'guardrails':
         // Guyton-Klinger guardrails
-        const expectedWithdrawal = initialWithdrawal * inflationFactor;
+        // Guardrail cuts/raises persist: start from the last real withdrawal
+        const expectedWithdrawal = currentWithdrawal * inflationFactor;
         const currentRate = expectedWithdrawal / startBalance;
         const initialRate = initialWithdrawal / portfolioValue;
         
@@ -629,7 +632,7 @@ export function runHistoricalSimulation(
   
   return {
     id: startYearIndex,
-    startingYear: 1926 + startYearIndex,
+    startingYear: HISTORICAL_FIRST_YEAR + startYearIndex,
     survived,
     depletedYear,
     finalBalance: balance,
@@ -684,11 +687,14 @@ export function runMonteCarloSimulation(
     // Generate random return
     const returnRate = generateRandomReturn(mean, stdDev);
     
-    // Calculate supplemental income
-    const suppIncome = year >= supplementalIncomeStartYear ? supplementalIncome : 0;
+    // Update inflation: year 1 uses today's dollars, later years are indexed
+    if (year > 1) {
+      inflationFactor *= (1 + inflationRate);
+    }
+
+    // Supplemental income (e.g. Social Security) is in today's dollars and indexed to inflation
+    const suppIncome = year >= supplementalIncomeStartYear ? supplementalIncome * inflationFactor : 0;
     
-    // Update inflation
-    inflationFactor *= (1 + inflationRate);
     
     // Calculate withdrawal based on strategy (same logic as historical)
     let withdrawal = currentWithdrawal;
@@ -701,7 +707,8 @@ export function runMonteCarloSimulation(
         withdrawal = startBalance * (annualWithdrawal / portfolioValue);
         break;
       case 'guardrails':
-        const expectedWithdrawal = initialWithdrawal * inflationFactor;
+        // Guardrail cuts/raises persist: start from the last real withdrawal
+        const expectedWithdrawal = currentWithdrawal * inflationFactor;
         const currentRate = expectedWithdrawal / startBalance;
         const initialRate = initialWithdrawal / portfolioValue;
         if (currentRate > initialRate * (1 + upperGuardrail)) {
@@ -807,6 +814,19 @@ export function runMonteCarloSimulation(
 export function runAllSimulations(
   inputs: SWRInputs
 ): SimulationResult[] {
+  // Seed only from the draw structure so every withdrawal rate, strategy and
+  // allocation in a comparison sees the same random paths
+  const drawStructure = {
+    method: inputs.simulationMethod ?? 'historical',
+    runs: inputs.monteCarloRuns ?? 10000,
+    years: inputs.retirementYears ?? 30
+  };
+  return withSeededRandom(drawStructure, inputs.seed, () => runAllSimulationsImpl(inputs));
+}
+
+function runAllSimulationsImpl(
+  inputs: SWRInputs
+): SimulationResult[] {
   const {
     portfolioValue,
     annualWithdrawal,
@@ -843,6 +863,8 @@ export function runAllSimulations(
     const simulations: SimulationResult[] = [];
     
     for (let i = 0; i < monteCarloRuns; i++) {
+      // Own random stream per run (common random numbers across inputs)
+      startRunStream(i);
       simulations.push(runMonteCarloSimulation(baseInputs, i));
     }
     
@@ -946,8 +968,15 @@ export function analyzeSequenceRisk(
     lowestBalance: s.lowestBalance
   }));
   
-  // Worst starting years
-  const worstStartingYears = sortedByFinal.slice(-5).reverse().map(s => ({
+  // Worst starting years: failed runs first (earliest depletion is worst; all
+  // end at $0, so final balance can't rank them), then lowest final balance
+  const sortedByWorst = [...simulations].sort((a, b) => {
+    if (!a.survived && !b.survived) return (a.depletedYear ?? Infinity) - (b.depletedYear ?? Infinity);
+    if (!a.survived) return -1;
+    if (!b.survived) return 1;
+    return a.finalBalance - b.finalBalance;
+  });
+  const worstStartingYears = sortedByWorst.slice(0, 5).map(s => ({
     year: s.startingYear,
     finalBalance: s.survived ? s.finalBalance : null,
     yearDepleted: s.depletedYear
@@ -1225,9 +1254,15 @@ export function calculateSWR(inputs: SWRInputs): SWRResult {
   const withdrawalRateComparison = calculateWithdrawalRateComparison(inputs);
   
   // Find max safe withdrawal rate (95%+ success)
-  const maxSafeWithdrawalRate = withdrawalRateComparison
+  // If none of the standard rates reaches 95%, test lower rates; 0 means even 2% fell short
+  let maxSafeWithdrawalRate = withdrawalRateComparison
     .filter(r => r.successRate >= 95)
-    .sort((a, b) => b.withdrawalRate - a.withdrawalRate)[0]?.withdrawalRate ?? 0.03;
+    .sort((a, b) => b.withdrawalRate - a.withdrawalRate)[0]?.withdrawalRate;
+  if (maxSafeWithdrawalRate === undefined) {
+    maxSafeWithdrawalRate = calculateWithdrawalRateComparison(inputs, [0.0275, 0.025, 0.0225, 0.02])
+      .filter(r => r.successRate >= 95)
+      .sort((a, b) => b.withdrawalRate - a.withdrawalRate)[0]?.withdrawalRate ?? 0;
+  }
   
   // Recommended withdrawal rate based on horizon
   const recommendedWithdrawalRate = retirementYears <= 30 ? 0.04 : retirementYears <= 40 ? 0.035 : 0.03;
